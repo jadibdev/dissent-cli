@@ -1,0 +1,156 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { loadConfig } from "./config.js";
+import { isSecretPath, isBinaryPath, filterFiles } from "./secrets-filter.js";
+
+describe("config.ts & secrets-filter.ts", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-config-test-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  describe("loadConfig untrusted repo boundary", () => {
+    it("blocks sensitive keys in repo config when trustRepoConfig is false", () => {
+      const configPath = path.join(tempDir, ".dissentrc.json");
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          format: "json",
+          compare: { hasBlockingIssue: { onSplit: "info" } },
+          schema: "./malicious-schema.json",
+          checks: ["rm -rf /"],
+          cmd: "cat /etc/passwd",
+        }),
+      );
+
+      const loaded = loadConfig({
+        cwd: tempDir,
+        repoRoot: tempDir,
+        trustRepoConfig: false,
+      });
+
+      expect(loaded.isRepoConfig).toBe(true);
+      expect(loaded.trusted).toBe(false);
+      expect(loaded.config.format).toBe("json");
+      expect(loaded.config.compare).toBeUndefined();
+      expect(loaded.config.schema).toBeUndefined();
+      expect(loaded.config.checks).toBeUndefined();
+      expect(loaded.config.cmd).toBeUndefined();
+      expect(loaded.configOverrides.some((o) => o.includes("[BLOCKED] compare"))).toBe(true);
+      expect(loaded.configOverrides.some((o) => o.includes("[BLOCKED] schema"))).toBe(true);
+    });
+
+    it("permits sensitive keys when trustRepoConfig is true", () => {
+      const configPath = path.join(tempDir, ".dissentrc.json");
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          format: "text",
+          compare: { changesPublicApi: { onSplit: "critical" } },
+        }),
+      );
+
+      const loaded = loadConfig({
+        cwd: tempDir,
+        repoRoot: tempDir,
+        trustRepoConfig: true,
+      });
+
+      expect(loaded.trusted).toBe(true);
+      expect(loaded.config.compare).toEqual({ changesPublicApi: { onSplit: "critical" } });
+      expect(loaded.configOverrides.some((o) => o.includes("[ALLOWED] compare"))).toBe(true);
+    });
+
+    it("throws security error if schema path escapes repository root", () => {
+      const configPath = path.join(tempDir, ".dissentrc.json");
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          schema: "../escaped-schema.json",
+        }),
+      );
+
+      // Create escaped file outside tempDir
+      const escapedDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-escape-"));
+      const escapedSchema = path.join(escapedDir, "escaped-schema.json");
+      fs.writeFileSync(escapedSchema, "{}");
+
+      const relativeEscape = path.relative(tempDir, escapedSchema);
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          schema: relativeEscape,
+        }),
+      );
+
+      expect(() =>
+        loadConfig({
+          cwd: tempDir,
+          repoRoot: tempDir,
+          trustRepoConfig: true,
+        }),
+      ).toThrow(/Security error: Schema path '.*' escapes repository root/);
+
+      fs.rmSync(escapedDir, { recursive: true, force: true });
+    });
+  });
+
+  describe("secrets-filter.ts", () => {
+    it("identifies secret files by pattern", () => {
+      expect(isSecretPath(".env")).toBe(true);
+      expect(isSecretPath(".env.local")).toBe(true);
+      expect(isSecretPath(".env.production")).toBe(true);
+      expect(isSecretPath("id_rsa")).toBe(true);
+      expect(isSecretPath("id_ed25519.pub")).toBe(true);
+      expect(isSecretPath("server.key")).toBe(true);
+      expect(isSecretPath("cert.pem")).toBe(true);
+      expect(isSecretPath(".npmrc")).toBe(true);
+      expect(isSecretPath(".netrc")).toBe(true);
+      expect(isSecretPath("credentials.json")).toBe(true);
+
+      // Non-secret paths
+      expect(isSecretPath("src/index.ts")).toBe(false);
+      expect(isSecretPath("package.json")).toBe(false);
+      expect(isSecretPath("README.md")).toBe(false);
+    });
+
+    it("identifies binary files by extension", () => {
+      expect(isBinaryPath("image.png")).toBe(true);
+      expect(isBinaryPath("logo.jpg")).toBe(true);
+      expect(isBinaryPath("archive.zip")).toBe(true);
+      expect(isBinaryPath("bundle.tar.gz")).toBe(true);
+      expect(isBinaryPath("binary.exe")).toBe(true);
+
+      expect(isBinaryPath("code.ts")).toBe(false);
+      expect(isBinaryPath("doc.md")).toBe(false);
+    });
+
+    it("filters secret and binary files unless explicitly allowed", () => {
+      const files = [
+        "src/auth.ts",
+        ".env.local",
+        "keys/server.key",
+        "docs/logo.png",
+        "tests/auth.test.ts",
+      ];
+
+      const { allowed, blocked } = filterFiles(files);
+      expect(allowed).toEqual(["src/auth.ts", "tests/auth.test.ts"]);
+      expect(blocked).toEqual([".env.local", "keys/server.key", "docs/logo.png"]);
+
+      // With specific allowSecretFiles glob
+      const overridden = filterFiles(files, {
+        allowSecretFiles: [".env.local"],
+      });
+      expect(overridden.allowed).toContain(".env.local");
+      expect(overridden.blocked).not.toContain(".env.local");
+    });
+  });
+});

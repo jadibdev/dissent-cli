@@ -1,10 +1,10 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import fs from "node:fs";
+import path from "node:path";
 
 export interface RepoConfig {
   models?: string[] | undefined;
-  format?: 'text' | 'json' | undefined;
-  failOn?: 'clear' | 'warnings' | 'review-required' | undefined;
+  format?: "text" | "json" | undefined;
+  failOn?: "clear" | "warnings" | "review-required" | undefined;
   timeout?: number | undefined;
   maxRetries?: number | undefined;
   maxConcurrency?: number | undefined;
@@ -30,23 +30,23 @@ export interface LoadedConfig {
 }
 
 const FORBIDDEN_UNTRUSTED_KEYS: Array<keyof RepoConfig> = [
-  'compare',
-  'schema',
-  'preset',
-  'ignorePatterns',
-  'checks',
-  'cmd',
-  'baseURL',
+  "compare",
+  "schema",
+  "preset",
+  "ignorePatterns",
+  "checks",
+  "cmd",
+  "baseURL",
 ];
 
 export function findConfigFile(startDir: string): string | null {
   let curr = path.resolve(startDir);
   while (true) {
-    const candidateJson = path.join(curr, '.dissentrc.json');
+    const candidateJson = path.join(curr, ".dissentrc.json");
     if (fs.existsSync(candidateJson)) {
       return candidateJson;
     }
-    const candidatePlain = path.join(curr, '.dissentrc');
+    const candidatePlain = path.join(curr, ".dissentrc");
     if (fs.existsSync(candidatePlain)) {
       return candidatePlain;
     }
@@ -80,25 +80,31 @@ export function loadConfig(options: {
 
   let rawContent: string;
   try {
-    rawContent = fs.readFileSync(configPath, 'utf8');
+    rawContent = fs.readFileSync(configPath, "utf8");
   } catch (err) {
-    throw new Error(`Failed to read config file at ${configPath}: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(
+      `Failed to read config file at ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawContent);
   } catch (err) {
-    throw new Error(`Invalid JSON in config file ${configPath}: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(
+      `Invalid JSON in config file ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error(`Config file ${configPath} must be a JSON object.`);
   }
 
   const rawConfig = parsed as RepoConfig;
   const realRepoRoot = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : path.resolve(repoRoot);
-  const realConfigPath = fs.existsSync(configPath) ? fs.realpathSync(configPath) : path.resolve(configPath);
+  const realConfigPath = fs.existsSync(configPath)
+    ? fs.realpathSync(configPath)
+    : path.resolve(configPath);
   const isRepoConfig = realConfigPath.startsWith(realRepoRoot);
   const trusted = !isRepoConfig || Boolean(options.trustRepoConfig);
 
@@ -119,12 +125,14 @@ export function loadConfig(options: {
     }
 
     // Path safety validation for schema path if provided as string
-    if (key === 'schema' && typeof val === 'string' && trusted) {
+    if (key === "schema" && typeof val === "string" && trusted) {
       const resolvedSchemaPath = path.resolve(path.dirname(configPath), val);
       if (fs.existsSync(resolvedSchemaPath)) {
         const realSchemaPath = fs.realpathSync(resolvedSchemaPath);
         if (!realSchemaPath.startsWith(realRepoRoot)) {
-          throw new Error(`Security error: Schema path '${val}' escapes repository root '${realRepoRoot}'`);
+          throw new Error(
+            `Security error: Schema path '${val}' escapes repository root '${realRepoRoot}'`,
+          );
         }
       }
     }

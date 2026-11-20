@@ -1,0 +1,160 @@
+import { describe, it, expect } from "vitest";
+import { loadAndNormalizeSchema } from "./schema-loader.js";
+import { resolvePreset } from "./presets.js";
+import { checkWitnessConsistency } from "./consistency.js";
+
+describe("schema-loader.ts, presets.ts & consistency.ts", () => {
+  describe("schema-loader.ts", () => {
+    it("rejects schemas exceeding 64 KB", () => {
+      const hugeSchema = {
+        type: "object",
+        properties: {
+          padding: { type: "string", description: "x".repeat(70 * 1024) },
+        },
+      };
+      expect(() => loadAndNormalizeSchema(hugeSchema)).toThrow(
+        /exceeds maximum allowed size of 64 KB/,
+      );
+    });
+
+    it("rejects remote $ref schemas", () => {
+      const remoteRef = {
+        type: "object",
+        properties: {
+          user: { $ref: "https://example.com/schemas/user.json" },
+        },
+      };
+      expect(() => loadAndNormalizeSchema(remoteRef)).toThrow(
+        /Remote schema references \(\$ref\) are prohibited/,
+      );
+    });
+
+    it("rejects async schemas ($async)", () => {
+      const asyncSchema = {
+        $async: true,
+        type: "object",
+        properties: {
+          id: { type: "string" },
+        },
+      };
+      expect(() => loadAndNormalizeSchema(asyncSchema)).toThrow(
+        /Async schemas \(\$async\) are not supported/,
+      );
+    });
+
+    it("enforces strict mode: additionalProperties: false and required properties", () => {
+      const schema = {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          age: { type: "number" },
+        },
+      };
+
+      // Fails because name and age are not listed in required
+      expect(() => loadAndNormalizeSchema(schema)).toThrow(
+        /All object properties must be listed in 'required'/,
+      );
+
+      // Succeeds with strictFillRequired
+      const result = loadAndNormalizeSchema(schema, { strictFillRequired: true });
+      expect(result.normalizedSchema["additionalProperties"]).toBe(false);
+      expect(result.normalizedSchema["required"]).toEqual(["name", "age"]);
+    });
+
+    it("Ajv validator catches non-conforming witness JSON outputs inside aiSchema", async () => {
+      const schema = {
+        type: "object",
+        required: ["score", "verdict"],
+        properties: {
+          score: { type: "number" },
+          verdict: { type: "string", enum: ["approved", "rejected"] },
+        },
+      };
+
+      const { aiSchema } = loadAndNormalizeSchema(schema);
+
+      // Valid output
+      const validRes = await aiSchema.validate!({ score: 95, verdict: "approved" });
+      expect(validRes.success).toBe(true);
+
+      // Invalid output (bad enum value)
+      const invalidEnumRes = await aiSchema.validate!({ score: 95, verdict: "maybe" });
+      expect(invalidEnumRes.success).toBe(false);
+      expect((invalidEnumRes as { error: Error }).error.message).toContain(
+        "JSON Schema validation failed",
+      );
+
+      // Invalid output (missing required property)
+      const missingPropRes = await aiSchema.validate!({ score: 95 });
+      expect(missingPropRes.success).toBe(false);
+    });
+  });
+
+  describe("presets.ts", () => {
+    it("returns deep clone without mutating cached bundle across calls", () => {
+      const preset1 = resolvePreset("code-review");
+      (preset1.schema as Record<string, unknown>)["mutated"] = true;
+
+      const preset2 = resolvePreset("code-review");
+      expect((preset2.schema as Record<string, unknown>)["mutated"]).toBeUndefined();
+    });
+
+    it("dynamically customizes architecture-decision recommendedChoice with customOptions", () => {
+      const resolved = resolvePreset("architecture-decision", {
+        customOptions: ["option-a", "option-b"],
+      });
+      const props = (resolved.schema as { properties: { recommendedChoice: { enum: string[] } } })
+        .properties;
+      expect(props.recommendedChoice.enum).toContain("option-a");
+      expect(props.recommendedChoice.enum).toContain("option-b");
+      expect(props.recommendedChoice.enum).toContain("hybrid");
+      expect(props.recommendedChoice.enum).toContain("keep-status-quo");
+    });
+  });
+
+  describe("consistency.ts", () => {
+    it("flags contradiction when weakensTests is true but hasBlockingIssue is false", () => {
+      const warnings = checkWitnessConsistency("code-review", "witness-1", {
+        weakensTests: true,
+        hasBlockingIssue: false,
+      });
+      expect(warnings.length).toBe(1);
+      expect(warnings[0]?.message).toContain(
+        "'weakensTests' is true but 'hasBlockingIssue' is false",
+      );
+    });
+
+    it("flags contradiction when hasVulnerability is false but severity is not none", () => {
+      const warnings = checkWitnessConsistency("security-audit", "witness-sec", {
+        hasVulnerability: false,
+        severity: "critical",
+      });
+      expect(warnings.length).toBe(1);
+      expect(warnings[0]?.message).toContain(
+        "'hasVulnerability' is false but 'severity' is 'critical'",
+      );
+    });
+
+    it("flags contradiction when contextSufficient is false with concrete fix in bug-diagnosis", () => {
+      const warnings = checkWitnessConsistency("bug-diagnosis", "witness-bug", {
+        contextSufficient: false,
+        fixStrategy: "control-flow-fix",
+      });
+      expect(warnings.length).toBe(1);
+      expect(warnings[0]?.message).toContain(
+        "'contextSufficient' is false but 'fixStrategy' is 'control-flow-fix'",
+      );
+    });
+
+    it("produces zero warnings for logically consistent outputs", () => {
+      const warnings = checkWitnessConsistency("code-review", "witness-clean", {
+        contextSufficient: true,
+        hasBlockingIssue: false,
+        weakensTests: false,
+        securityConcern: false,
+      });
+      expect(warnings.length).toBe(0);
+    });
+  });
+});

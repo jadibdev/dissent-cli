@@ -10,23 +10,23 @@ export const EXIT_CODES = {
 export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
 
 export type CliStatus =
-  | 'clear'
-  | 'warnings'
-  | 'review-required'
-  | 'confirmed'
-  | 'rejected'
-  | 'uncertain'
-  | 'non-gating'
-  | 'all-failed'
-  | 'insufficient-quorum';
+  | "clear"
+  | "warnings"
+  | "review-required"
+  | "confirmed"
+  | "rejected"
+  | "uncertain"
+  | "non-gating"
+  | "all-failed"
+  | "insufficient-quorum";
 
 export interface ComputeExitCodeOptions {
   gating: boolean;
   answeredCount: number;
   totalWitnesses: number;
-  advisory?: 'clear' | 'warnings' | 'review-required' | undefined;
-  adjudicationVerdict?: 'confirmed' | 'rejected' | 'uncertain' | undefined;
-  failOn?: 'clear' | 'warnings' | 'review-required' | undefined;
+  advisory?: "clear" | "warnings" | "review-required" | undefined;
+  adjudicationVerdict?: "confirmed" | "rejected" | "uncertain" | undefined;
+  failOn?: "clear" | "warnings" | "review-required" | undefined;
   noEpistemicExit?: boolean | undefined;
   unanimousContextInsufficient?: boolean | undefined;
   truncatedDiff?: boolean | undefined;
@@ -39,53 +39,57 @@ export function computeStatusAndExitCode(opts: ComputeExitCodeOptions): {
   // Precedence:
   // 1. All-failed (quorum answered == 0) -> 3
   if (opts.answeredCount === 0) {
-    return { status: 'all-failed', exitCode: EXIT_CODES.ALL_PROVIDERS_FAILED };
+    return { status: "all-failed", exitCode: EXIT_CODES.ALL_PROVIDERS_FAILED };
   }
 
   // 2. Non-gating commands (ask) -> exit 0 as long as answered >= 1
   if (!opts.gating) {
-    return { status: 'non-gating', exitCode: EXIT_CODES.CLEAN };
+    return { status: "non-gating", exitCode: EXIT_CODES.CLEAN };
   }
 
   // 3. Quorum collapsed to 1 answered -> exit 2 (epistemic attention required)
   if (opts.answeredCount === 1) {
     const code = opts.noEpistemicExit ? EXIT_CODES.CLEAN : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
-    return { status: 'insufficient-quorum', exitCode: code };
+    return { status: "insufficient-quorum", exitCode: code };
   }
 
   // 4. Adjudication verdict
   if (opts.adjudicationVerdict) {
-    if (opts.adjudicationVerdict === 'rejected') {
+    if (opts.adjudicationVerdict === "rejected") {
       // Deterministic failure: NEVER suppressed by --no-epistemic-exit
-      return { status: 'rejected', exitCode: EXIT_CODES.DETERMINISTIC_REJECTION };
+      return { status: "rejected", exitCode: EXIT_CODES.DETERMINISTIC_REJECTION };
     }
-    if (opts.adjudicationVerdict === 'uncertain') {
-      const code = opts.noEpistemicExit ? EXIT_CODES.CLEAN : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
-      return { status: 'uncertain', exitCode: code };
+    if (opts.adjudicationVerdict === "uncertain") {
+      const code = opts.noEpistemicExit
+        ? EXIT_CODES.CLEAN
+        : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
+      return { status: "uncertain", exitCode: code };
     }
-    if (opts.adjudicationVerdict === 'confirmed') {
+    if (opts.adjudicationVerdict === "confirmed") {
       // Check if truncated diff or unanimous context insufficient
       if (opts.truncatedDiff || opts.unanimousContextInsufficient) {
-        const code = opts.noEpistemicExit ? EXIT_CODES.CLEAN : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
-        return { status: 'review-required', exitCode: code };
+        const code = opts.noEpistemicExit
+          ? EXIT_CODES.CLEAN
+          : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
+        return { status: "review-required", exitCode: code };
       }
-      return { status: 'confirmed', exitCode: EXIT_CODES.CLEAN };
+      return { status: "confirmed", exitCode: EXIT_CODES.CLEAN };
     }
   }
 
   // 5. Epistemic review advisory
-  const advisory = opts.advisory ?? 'clear';
+  const advisory = opts.advisory ?? "clear";
   let status: CliStatus = advisory;
 
   if (opts.truncatedDiff || opts.unanimousContextInsufficient) {
-    status = 'review-required';
+    status = "review-required";
   }
 
-  const failOn = opts.failOn ?? 'review-required';
+  const failOn = opts.failOn ?? "review-required";
   const shouldFail =
-    (failOn === 'review-required' && status === 'review-required') ||
-    (failOn === 'warnings' && (status === 'warnings' || status === 'review-required')) ||
-    (failOn === 'clear' && status !== 'clear');
+    (failOn === "review-required" && status === "review-required") ||
+    (failOn === "warnings" && (status === "warnings" || status === "review-required")) ||
+    (failOn === "clear" && status !== "clear");
 
   let exitCode: ExitCode = EXIT_CODES.CLEAN;
   if (shouldFail) {

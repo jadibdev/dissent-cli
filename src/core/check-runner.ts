@@ -1,49 +1,49 @@
-import { spawn } from 'node:child_process';
-import { execSync } from 'node:child_process';
+import { spawn } from "node:child_process";
+import { execSync } from "node:child_process";
 
 const MAX_CHECK_OUTPUT_BYTES = 4096; // 4 KB
 
 const SAFE_ENV_VARS = new Set([
-  'PATH',
-  'Path',
-  'PATHEXT',
-  'HOME',
-  'USERPROFILE',
-  'HOMEDRIVE',
-  'HOMEPATH',
-  'TMPDIR',
-  'TEMP',
-  'TMP',
-  'CI',
-  'NODE_ENV',
-  'SYSTEMROOT',
-  'COMSPEC',
-  'SHELL',
-  'TERM',
-  'LANG',
-  'LC_ALL',
+  "PATH",
+  "Path",
+  "PATHEXT",
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "CI",
+  "NODE_ENV",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "SHELL",
+  "TERM",
+  "LANG",
+  "LC_ALL",
 ]);
 
 export function killTree(pid: number): void {
-  if (process.platform === 'win32') {
+  if (process.platform === "win32") {
     try {
-      execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore' });
+      execSync(`taskkill /pid ${pid} /T /F`, { stdio: "ignore" });
     } catch {
       // process already dead
     }
   } else {
     try {
-      process.kill(-pid, 'SIGTERM');
+      process.kill(-pid, "SIGTERM");
       setTimeout(() => {
         try {
-          process.kill(-pid, 'SIGKILL');
+          process.kill(-pid, "SIGKILL");
         } catch {
           // ignore
         }
       }, 500).unref();
     } catch {
       try {
-        process.kill(pid, 'SIGTERM');
+        process.kill(pid, "SIGTERM");
       } catch {
         // ignore
       }
@@ -60,8 +60,8 @@ export function buildSafeChildEnv(options: {
   }
 
   const safe: NodeJS.ProcessEnv = {
-    CI: '1',
-    NODE_ENV: 'test',
+    CI: "1",
+    NODE_ENV: "test",
   };
 
   for (const [k, v] of Object.entries(process.env)) {
@@ -75,11 +75,11 @@ export function buildSafeChildEnv(options: {
   for (const k of Object.keys(safe)) {
     const upper = k.toUpperCase();
     if (
-      upper.includes('KEY') ||
-      upper.includes('TOKEN') ||
-      upper.includes('SECRET') ||
-      upper.includes('PASSWORD') ||
-      upper.includes('AUTH')
+      upper.includes("KEY") ||
+      upper.includes("TOKEN") ||
+      upper.includes("SECRET") ||
+      upper.includes("PASSWORD") ||
+      upper.includes("AUTH")
     ) {
       delete safe[k];
     }
@@ -94,7 +94,7 @@ export function buildSafeChildEnv(options: {
 
 export interface CheckRunResult {
   command: string;
-  outcome: 'pass' | 'fail' | 'unknown';
+  outcome: "pass" | "fail" | "unknown";
   exitCode: number | null;
   durationMs: number;
   stdout: string;
@@ -113,7 +113,7 @@ export interface RunCheckOptions {
 
 export async function runCheckCommand(
   command: string,
-  options: RunCheckOptions = {}
+  options: RunCheckOptions = {},
 ): Promise<CheckRunResult> {
   const start = Date.now();
   const cwd = options.cwd ?? process.cwd();
@@ -132,15 +132,14 @@ export async function runCheckCommand(
     let timedOut = false;
     let aborted = false;
 
-    const isWindows = process.platform === 'win32';
-    const shell = isWindows ? (process.env['COMSPEC'] || 'cmd.exe') : '/bin/sh';
-    const shellArgs = isWindows ? ['/d', '/s', '/c', command] : ['-c', command];
+    const isWindows = process.platform === "win32";
 
-    const child = spawn(shell, shellArgs, {
+    const child = spawn(command, {
       cwd,
       env,
+      shell: true,
       detached: !isWindows, // detached for process group kill on POSIX
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ["ignore", "pipe", "pipe"],
     });
 
     const timer = setTimeout(() => {
@@ -158,10 +157,10 @@ export async function runCheckCommand(
     };
 
     if (options.signal) {
-      options.signal.addEventListener('abort', onAbort, { once: true });
+      options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    child.stdout?.on('data', (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       totalStdoutBytes += chunk.length;
       if (totalStdoutBytes <= MAX_CHECK_OUTPUT_BYTES) {
         stdoutChunks.push(chunk);
@@ -174,7 +173,7 @@ export async function runCheckCommand(
       }
     });
 
-    child.stderr?.on('data', (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       totalStderrBytes += chunk.length;
       if (totalStderrBytes <= MAX_CHECK_OUTPUT_BYTES) {
         stderrChunks.push(chunk);
@@ -187,41 +186,43 @@ export async function runCheckCommand(
       }
     });
 
-    child.on('error', (err) => {
+    child.on("error", (err) => {
       clearTimeout(timer);
       if (options.signal) {
-        options.signal.removeEventListener('abort', onAbort);
+        options.signal.removeEventListener("abort", onAbort);
       }
       resolve({
         command,
-        outcome: 'unknown',
+        outcome: "unknown",
         exitCode: null,
         durationMs: Date.now() - start,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: err.message,
         truncated,
         error: err.message,
       });
     });
 
-    child.on('close', (code) => {
+    child.on("close", (code) => {
       clearTimeout(timer);
       if (options.signal) {
-        options.signal.removeEventListener('abort', onAbort);
+        options.signal.removeEventListener("abort", onAbort);
       }
 
       const durationMs = Date.now() - start;
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
 
       if (timedOut) {
         resolve({
           command,
-          outcome: 'unknown',
+          outcome: "unknown",
           exitCode: null,
           durationMs,
           stdout,
-          stderr: stderr ? `${stderr}\n[Timeout: exceeded ${timeoutMs}ms]` : `[Timeout: exceeded ${timeoutMs}ms]`,
+          stderr: stderr
+            ? `${stderr}\n[Timeout: exceeded ${timeoutMs}ms]`
+            : `[Timeout: exceeded ${timeoutMs}ms]`,
           truncated,
           error: `Check command timed out after ${timeoutMs}ms`,
         });
@@ -231,13 +232,13 @@ export async function runCheckCommand(
       if (aborted) {
         resolve({
           command,
-          outcome: 'unknown',
+          outcome: "unknown",
           exitCode: null,
           durationMs,
           stdout,
-          stderr: stderr ? `${stderr}\n[Aborted by user]` : '[Aborted by user]',
+          stderr: stderr ? `${stderr}\n[Aborted by user]` : "[Aborted by user]",
           truncated,
-          error: 'Check command aborted',
+          error: "Check command aborted",
         });
         return;
       }
@@ -246,23 +247,24 @@ export async function runCheckCommand(
       // On Windows cmd.exe: exit code 9009 or 1 with 'not recognized'
       // On POSIX: exit code 127
       const notFoundPosix = code === 127;
-      const notFoundWin = code === 9009 || (isWindows && code === 1 && stderr.includes('not recognized'));
+      const notFoundWin =
+        code === 9009 || (isWindows && code === 1 && stderr.includes("not recognized"));
 
       if (notFoundPosix || notFoundWin) {
         resolve({
           command,
-          outcome: 'unknown',
+          outcome: "unknown",
           exitCode: code,
           durationMs,
           stdout,
-          stderr: stderr || 'Command not found',
+          stderr: stderr || "Command not found",
           truncated,
-          error: 'Command not found',
+          error: "Command not found",
         });
         return;
       }
 
-      const outcome = code === 0 ? 'pass' : 'fail';
+      const outcome = code === 0 ? "pass" : "fail";
       resolve({
         command,
         outcome,

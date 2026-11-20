@@ -1,5 +1,5 @@
-import path from 'node:path';
-import fs from 'node:fs';
+import path from "node:path";
+import fs from "node:fs";
 
 const DEFAULT_SECRET_PATTERNS = [
   /^\.env(\..+)?$/i,
@@ -13,35 +13,35 @@ const DEFAULT_SECRET_PATTERNS = [
 ];
 
 const KNOWN_BINARY_EXTENSIONS = new Set([
-  '.png',
-  '.jpg',
-  '.jpeg',
-  '.gif',
-  '.webp',
-  '.ico',
-  '.pdf',
-  '.zip',
-  '.tar',
-  '.gz',
-  '.tgz',
-  '.7z',
-  '.rar',
-  '.exe',
-  '.dll',
-  '.so',
-  '.dylib',
-  '.wasm',
-  '.pyc',
-  '.class',
-  '.jar',
-  '.woff',
-  '.woff2',
-  '.ttf',
-  '.eot',
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".ico",
+  ".pdf",
+  ".zip",
+  ".tar",
+  ".gz",
+  ".tgz",
+  ".7z",
+  ".rar",
+  ".exe",
+  ".dll",
+  ".so",
+  ".dylib",
+  ".wasm",
+  ".pyc",
+  ".class",
+  ".jar",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".eot",
 ]);
 
 export function isSecretPath(filePath: string): boolean {
-  const norm = filePath.replace(/\\/g, '/');
+  const norm = filePath.replace(/\\/g, "/");
   const base = path.basename(norm);
   for (const regex of DEFAULT_SECRET_PATTERNS) {
     if (regex.test(base)) {
@@ -49,8 +49,8 @@ export function isSecretPath(filePath: string): boolean {
     }
   }
   // Check if inside sensitive directories like .ssh, .gnupg
-  const parts = norm.split('/');
-  if (parts.includes('.ssh') || parts.includes('.gnupg')) {
+  const parts = norm.split("/");
+  if (parts.includes(".ssh") || parts.includes(".gnupg")) {
     return true;
   }
   return false;
@@ -78,7 +78,7 @@ export interface FilterSecretsOptions {
 
 export function filterFiles(
   filePaths: string[],
-  options: FilterSecretsOptions = {}
+  options: FilterSecretsOptions = {},
 ): { allowed: string[]; blocked: string[] } {
   const allowed: string[] = [];
   const blocked: string[] = [];
@@ -91,8 +91,8 @@ export function filterFiles(
     if (isSecret || isBin) {
       // Check if explicitly allowed
       const isAllowedByGlob = allowGlobs.some((g) => {
-        if (g === '*' || g === '**/*') return true;
-        const norm = file.replace(/\\/g, '/');
+        if (g === "*" || g === "**/*") return true;
+        const norm = file.replace(/\\/g, "/");
         return norm === g || norm.endsWith(g);
       });
 
@@ -111,17 +111,17 @@ export function filterFiles(
 
 export function readTextFileSafely(
   filePath: string,
-  options: FilterSecretsOptions = {}
+  options: FilterSecretsOptions = {},
 ): { content: string; blocked: boolean; reason?: string } {
   if (isSecretPath(filePath)) {
     const isAllowed = (options.allowSecretFiles ?? []).some((g) => filePath.endsWith(g));
     if (!isAllowed) {
-      return { content: '', blocked: true, reason: 'secret-file' };
+      return { content: "", blocked: true, reason: "secret-file" };
     }
   }
 
   if (isBinaryPath(filePath)) {
-    return { content: '', blocked: true, reason: 'binary-extension' };
+    return { content: "", blocked: true, reason: "binary-extension" };
   }
 
   if (!fs.existsSync(filePath)) {
@@ -130,8 +130,8 @@ export function readTextFileSafely(
 
   const buf = fs.readFileSync(filePath);
   if (isBinaryContent(buf)) {
-    return { content: '', blocked: true, reason: 'binary-content' };
+    return { content: "", blocked: true, reason: "binary-content" };
   }
 
-  return { content: buf.toString('utf8'), blocked: false };
+  return { content: buf.toString("utf8"), blocked: false };
 }

@@ -1,0 +1,43 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "id": "ask-general",
+  "version": 1,
+  "description": "General non-gating technical question answering and multi-model consensus.",
+  "strictCoverage": true,
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "contextSufficient",
+      "confidence",
+      "answer",
+      "caveatsAndAlternatives"
+    ],
+    "properties": {
+      "contextSufficient": {
+        "type": "boolean",
+        "description": "True if sufficient context is available to provide a definitive answer."
+      },
+      "confidence": {
+        "type": "string",
+        "enum": ["low", "medium", "high"],
+        "description": "Model self-assessed confidence level."
+      },
+      "answer": {
+        "type": "string",
+        "description": "Primary answer to the question."
+      },
+      "caveatsAndAlternatives": {
+        "type": "string",
+        "description": "Edge cases, trade-offs, caveats, and alternative viewpoints."
+      }
+    }
+  },
+  "compare": {
+    "contextSufficient": { "onSplit": "warn" },
+    "confidence": { "onSplit": "info" },
+    "answer": { "comparator": "none" },
+    "caveatsAndAlternatives": { "comparator": "none" }
+  },
+  "promptTemplate": "You are an expert software engineer answering a technical inquiry.\n\nInstructions:\n1. If insufficient background is provided, set contextSufficient to false and lower your confidence score.\n2. Provide a clear, actionable, and accurate answer.\n3. Mention any relevant caveats, edge cases, and alternatives."
+}

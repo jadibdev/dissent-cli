@@ -1,0 +1,56 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "id": "architecture-decision",
+  "version": 1,
+  "description": "Evaluation of architectural trade-offs, options, reversibility, and migration risk.",
+  "strictCoverage": true,
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "contextSufficient",
+      "recommendedChoice",
+      "isEasilyReversible",
+      "migrationRisk",
+      "tradeoffs",
+      "recommendation"
+    ],
+    "properties": {
+      "contextSufficient": {
+        "type": "boolean",
+        "description": "True if sufficient requirements, constraints, and architecture context are present."
+      },
+      "recommendedChoice": {
+        "type": "string",
+        "enum": ["hybrid", "keep-status-quo", "needs-more-info"],
+        "description": "The recommended option choice or fallback decision."
+      },
+      "isEasilyReversible": {
+        "type": "boolean",
+        "description": "True if this architectural decision can be reversed or migrated away from with low effort (two-way door)."
+      },
+      "migrationRisk": {
+        "type": "string",
+        "enum": ["low", "medium", "high"],
+        "description": "Risk profile and complexity of migrating to this approach."
+      },
+      "tradeoffs": {
+        "type": "string",
+        "description": "Key trade-offs, pros, and cons considered."
+      },
+      "recommendation": {
+        "type": "string",
+        "description": "Final recommendation rationale and implementation guidance."
+      }
+    }
+  },
+  "compare": {
+    "contextSufficient": { "onSplit": "warn" },
+    "recommendedChoice": { "onSplit": "critical" },
+    "isEasilyReversible": { "onSplit": "warn" },
+    "migrationRisk": { "onSplit": "warn" },
+    "tradeoffs": { "comparator": "none" },
+    "recommendation": { "comparator": "none" }
+  },
+  "promptTemplate": "You are a principal software architect evaluating competing technical designs and proposals.\n\nInstructions:\n1. If requirements or operational constraints are missing, set contextSufficient to false and recommendedChoice to 'needs-more-info'.\n2. Evaluate whether decisions represent two-way doors (easily reversible) or one-way doors.\n3. Be realistic about migration risk and operational complexity.\n4. Justify your chosen recommendation rigorously."
+}

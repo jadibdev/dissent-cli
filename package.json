@@ -1,0 +1,71 @@
+{
+  "name": "dissent-cli",
+  "version": "0.1.0",
+  "description": "Agent-first CLI and MCP server for multi-model verification and epistemic consensus.",
+  "keywords": [
+    "ai",
+    "ai-sdk",
+    "dissent",
+    "cli",
+    "mcp",
+    "multi-model",
+    "verification",
+    "code-review"
+  ],
+  "license": "Apache-2.0",
+  "author": "Mohamed Jadib (https://github.com/jadibdev)",
+  "homepage": "https://github.com/jadibdev/dissent-cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jadibdev/dissent-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jadibdev/dissent-cli/issues"
+  },
+  "type": "module",
+  "main": "./dist/cli-app.js",
+  "types": "./dist/cli-app.d.ts",
+  "bin": {
+    "dissent-cli": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "schemas",
+    "README.md",
+    "LICENSE",
+    "SKILL.md"
+  ],
+  "packageManager": "pnpm@11.28.6",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "pnpm build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.build.json && tsc --noEmit -p tsconfig.json",
+    "lint": "oxlint && oxfmt --check src schemas tsdown.config.ts vitest.config.ts",
+    "format": "oxfmt src schemas tsdown.config.ts vitest.config.ts"
+  },
+  "dependencies": {
+    "ai": "^7.0.168",
+    "ajv": "^8.17.1",
+    "commander": "^13.1.0",
+    "dissent": "file:../dissent",
+    "zod": "^4.1.8"
+  },
+  "devDependencies": {
+    "@ai-sdk/anthropic": "4.0.101",
+    "@ai-sdk/gateway": "4.0.141",
+    "@ai-sdk/google": "4.0.116",
+    "@ai-sdk/openai": "4.0.113",
+    "@changesets/cli": "2.27.10",
+    "@types/node": "22.19.19",
+    "oxfmt": "^0.41.0",
+    "oxlint": "^1.56.0",
+    "tsdown": "^0.23.0",
+    "typescript": "6.0.3",
+    "unrun": "^0.3.1",
+    "vitest": "4.1.11"
+  }
+}

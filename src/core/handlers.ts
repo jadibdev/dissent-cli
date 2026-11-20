@@ -1,0 +1,583 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  corroborate,
+  adjudicate,
+  formatLedger,
+  type Evidence,
+  type Ledger,
+  type Adjudication,
+} from 'dissent';
+import type { LanguageModel } from 'ai';
+import { loadDiff, loadContext, type LoadedDiffResult, type LoadedContextResult } from './context-loader.js';
+import { resolvePreset, type ResolvedPreset } from './presets.js';
+import { loadAndNormalizeSchema } from './schema-loader.js';
+import {
+  resolveWitnessRoutes,
+  createWitnessModels,
+  type ModelResolverDeps,
+  type ParsedWitnessRoute,
+} from './models.js';
+import { runCheckCommand, type CheckRunResult } from './check-runner.js';
+import { createCheckEvidence, loadEvidenceFile, validateEvidenceAgainstPlan } from './evidence-loader.js';
+import { checkWitnessConsistency, type ConsistencyWarning } from './consistency.js';
+import { computeStatusAndExitCode, EXIT_CODES, type CliStatus, type ExitCode } from './exit-codes.js';
+import type { RepoConfig } from './config.js';
+
+export interface CommonHandlerDeps {
+  cwd?: string | undefined;
+  env?: NodeJS.ProcessEnv | undefined;
+  stdout?: ((msg: string) => void) | undefined;
+  stderr?: ((msg: string) => void) | undefined;
+  modelResolverDeps?: ModelResolverDeps | undefined;
+  customCorroborate?: typeof corroborate | undefined;
+}
+
+export interface ReviewOptions {
+  staged?: boolean | undefined;
+  base?: string | undefined;
+  pr?: string | undefined;
+  patchFile?: string | undefined;
+  stdin?: boolean | undefined;
+  models?: string[] | undefined;
+  preset?: string | undefined;
+  schema?: string | undefined;
+  files?: string[] | undefined;
+  contextMode?: 'changed-files' | 'diff-only' | undefined;
+  check?: string | undefined;
+  evidence?: string[] | undefined;
+  authorModel?: string | undefined;
+  excludeAuthor?: boolean | undefined;
+  strictAuthorMatch?: boolean | undefined;
+  format?: 'text' | 'json' | undefined;
+  failOn?: 'clear' | 'warnings' | 'review-required' | undefined;
+  noEpistemicExit?: boolean | undefined;
+  maxDiffBytes?: number | undefined;
+  maxContextBytes?: number | undefined;
+  allowTruncate?: boolean | undefined;
+  allowSecretFiles?: string[] | undefined;
+  timeout?: number | undefined;
+  maxRetries?: number | undefined;
+  maxConcurrency?: number | undefined;
+  maxOutputTokens?: number | undefined;
+  dryRun?: boolean | undefined;
+  quiet?: boolean | undefined;
+  signal?: AbortSignal | undefined;
+  repoConfig?: RepoConfig | undefined;
+}
+
+export interface AskOptions {
+  question?: string | undefined;
+  promptFile?: string | undefined;
+  stdin?: boolean | undefined;
+  cmd?: string | undefined;
+  cmdTimeout?: number | undefined;
+  models?: string[] | undefined;
+  preset?: string | undefined;
+  schema?: string | undefined;
+  files?: string[] | undefined;
+  authorModel?: string | undefined;
+  excludeAuthor?: boolean | undefined;
+  format?: 'text' | 'json' | undefined;
+  allowSecretFiles?: string[] | undefined;
+  timeout?: number | undefined;
+  maxRetries?: number | undefined;
+  maxConcurrency?: number | undefined;
+  maxOutputTokens?: number | undefined;
+  dryRun?: boolean | undefined;
+  quiet?: boolean | undefined;
+  signal?: AbortSignal | undefined;
+  repoConfig?: RepoConfig | undefined;
+}
+
+export interface CliEnvelope {
+  protocol: 'dissent-cli/1';
+  exitCode: ExitCode;
+  status: CliStatus;
+  gating: boolean;
+  blind: boolean;
+  preset: { id: string; version: number; templateHash: string; schemaHash?: string };
+  diff?: LoadedDiffResult['meta'] | undefined;
+  contextFiles: string[];
+  contextBytes: number;
+  blockedFiles: string[];
+  authorExclusionMatched: boolean;
+  consistencyWarnings: ConsistencyWarning[];
+  usage?: Record<string, unknown> | undefined;
+  ledger?: unknown;
+  adjudication?: unknown;
+  rendered?: string | undefined;
+}
+
+export async function handleReview(
+  options: ReviewOptions,
+  deps: CommonHandlerDeps = {}
+): Promise<{ exitCode: ExitCode; envelope?: CliEnvelope; output: string }> {
+  const cwd = deps.cwd ?? process.cwd();
+  const writeOut = deps.stdout ?? ((m: string) => process.stdout.write(m));
+  const writeErr = deps.stderr ?? ((m: string) => process.stderr.write(m));
+
+  // 1. Mutually exclusive target validation
+  const targetFlags = [
+    options.staged ? '--staged' : null,
+    options.base ? `--base ${options.base}` : null,
+    options.pr ? `--pr ${options.pr}` : null,
+    options.patchFile ? `patch: ${options.patchFile}` : null,
+    options.stdin ? '--stdin' : null,
+  ].filter(Boolean);
+
+  if (targetFlags.length > 1) {
+    writeErr(`Error: Mutually exclusive diff targets specified: ${targetFlags.join(', ')}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Mutually exclusive diff targets' };
+  }
+
+  // 2. Revision safety check for --check
+  if (options.check) {
+    if (options.pr || options.patchFile || options.stdin) {
+      writeErr(
+        `Error: Cannot run --check against external or patch diffs (${targetFlags.join(', ')}) without an isolated worktree checkout.\n`
+      );
+      return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Invalid --check target' };
+    }
+  }
+
+  // 3. Load diff
+  let diffRes: LoadedDiffResult;
+  try {
+    diffRes = loadDiff({
+      cwd,
+      staged: options.staged,
+      base: options.base,
+      pr: options.pr,
+      patchFile: options.patchFile,
+      stdin: options.stdin,
+      maxDiffBytes: options.maxDiffBytes ?? options.repoConfig?.maxDiffBytes,
+      allowSecretFiles: options.allowSecretFiles,
+    });
+  } catch (err) {
+    writeErr(`Error loading diff: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Diff load error' };
+  }
+
+  if (!diffRes.diffText.trim()) {
+    writeErr('Error: No reviewable changes found in target diff after secret/lockfile filtering.\n');
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'No reviewable changes' };
+  }
+
+  if (diffRes.meta.truncated && !options.allowTruncate) {
+    writeErr(
+      `Error: Diff size (${diffRes.meta.reviewedBytes} bytes) exceeds maximum limit. Truncated without --allow-truncate.\n`
+    );
+    const { status, exitCode } = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 0,
+      totalWitnesses: 0,
+      truncatedDiff: true,
+      noEpistemicExit: options.noEpistemicExit,
+    });
+    return { exitCode, output: 'Diff truncated' };
+  }
+
+  // 4. Load context files
+  const contextRes = loadContext({
+    cwd,
+    contextMode: options.contextMode ?? 'changed-files',
+    files: options.files,
+    changedFiles: diffRes.changedFiles,
+    maxContextBytes: options.maxContextBytes ?? options.repoConfig?.maxContextBytes,
+    allowSecretFiles: options.allowSecretFiles,
+  });
+
+  const allBlocked = Array.from(new Set([...diffRes.meta.blockedFiles, ...contextRes.blockedFiles]));
+
+  // 5. Load preset & schema
+  const presetName = options.preset ?? options.repoConfig?.preset ?? 'code-review';
+  let resolvedPreset: ResolvedPreset;
+  try {
+    resolvedPreset = resolvePreset(presetName);
+  } catch (err) {
+    writeErr(`Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Preset error' };
+  }
+
+  const { aiSchema, normalizedSchema } = loadAndNormalizeSchema(resolvedPreset.schema, {
+    strictCoverage: resolvedPreset.strictCoverage,
+  });
+
+  // 6. Model resolution
+  const rawWitnessList =
+    options.models ??
+    options.repoConfig?.models ??
+    (process.env['DISSENT_MODELS'] ? process.env['DISSENT_MODELS'].split(',') : []);
+
+  let parsedRoutes: ParsedWitnessRoute[];
+  try {
+    parsedRoutes = resolveWitnessRoutes(rawWitnessList);
+  } catch (err) {
+    writeErr(`Error resolving models: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Model error' };
+  }
+
+  // Author exclusion setup
+  const authorModels = options.authorModel ? [options.authorModel.trim()] : [];
+  const excludeAuthor = options.authorModel ? (options.excludeAuthor ?? true) : false;
+
+  let witnessModels: Record<string, LanguageModel> = {};
+  if (!options.dryRun) {
+    try {
+      witnessModels = await createWitnessModels(parsedRoutes, deps.modelResolverDeps);
+    } catch (err) {
+      writeErr(`Error initializing models: ${err instanceof Error ? err.message : String(err)}\n`);
+      return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Model init error' };
+    }
+  }
+
+  // 7. Dry run short-circuit
+  if (options.dryRun) {
+    const dryRunOutput = {
+      dryRun: true,
+      routes: parsedRoutes,
+      contextFiles: contextRes.contextFiles,
+      contextBytes: contextRes.contextBytes,
+      diff: diffRes.meta,
+      blockedFiles: allBlocked,
+      preset: { id: resolvedPreset.id, version: resolvedPreset.version },
+    };
+    const rendered = JSON.stringify(dryRunOutput, null, 2);
+    writeOut(rendered + '\n');
+    return { exitCode: EXIT_CODES.CLEAN, output: rendered };
+  }
+
+  // 8. Run --check if provided (BLIND: never pass check results into witness prompts)
+  let checkResult: CheckRunResult | undefined;
+  if (options.check) {
+    if (!options.quiet) {
+      writeErr(`[check] Running command: ${options.check}\n`);
+    }
+    checkResult = await runCheckCommand(options.check, {
+      cwd,
+      timeoutMs: options.timeout ?? 60_000,
+      signal: options.signal,
+    });
+    if (!options.quiet) {
+      writeErr(`[check] Outcome: ${checkResult.outcome} (exit ${checkResult.exitCode}, ${checkResult.durationMs}ms)\n`);
+    }
+  }
+
+  // 9. Execute corroborate
+  const prompt = `${resolvedPreset.promptTemplate}\n\n=== Context Files ===\n${contextRes.contextText || '(No additional context files)'}\n\n=== Code Diff ===\n${diffRes.diffText}`;
+
+  const provenance =
+    authorModels.length > 0 ? { authorModels, excludeAuthor } : undefined;
+
+  const corroborateFn = deps.customCorroborate ?? corroborate;
+  const timeoutMs = options.timeout ?? options.repoConfig?.timeout ?? 180_000;
+
+  let ledger: Ledger<unknown, string>;
+  try {
+    const corroborateOpts: Parameters<typeof corroborateFn>[0] = {
+      witnesses: witnessModels,
+      schema: aiSchema as any,
+      compare: resolvedPreset.compare as any,
+      prompt,
+      maxRetries: options.maxRetries ?? options.repoConfig?.maxRetries ?? 0,
+      maxConcurrency: options.maxConcurrency ?? options.repoConfig?.maxConcurrency ?? 4,
+      timeout: { totalMs: timeoutMs },
+      onWitness: (label, record) => {
+        if (!options.quiet) {
+          writeErr(`[settled] ${label}: ${record.status} (${record.durationMs}ms)\n`);
+        }
+      },
+    };
+    if (provenance) {
+      corroborateOpts.provenance = provenance;
+    }
+    if (options.signal) {
+      corroborateOpts.abortSignal = options.signal;
+    }
+
+    ledger = await corroborateFn(corroborateOpts);
+  } catch (err) {
+    writeErr(`Corroborate execution failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Corroborate failed' };
+  }
+
+  // Author exclusion match check
+  let authorExclusionMatched = true;
+  if (excludeAuthor && authorModels.length > 0) {
+    if (ledger.independence.excludedWitnesses.length === 0) {
+      authorExclusionMatched = false;
+      const warnMsg = `Warning: Author model '${authorModels.join(', ')}' did not match any requested witness identifiers.\n`;
+      writeErr(warnMsg);
+      if (options.strictAuthorMatch) {
+        return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Strict author match failed' };
+      }
+    }
+  }
+
+  // Consistency checks across answered witnesses
+  const consistencyWarnings: ConsistencyWarning[] = [];
+  let unanimousContextInsufficient = false;
+  let contextInsufficientCount = 0;
+
+  for (const [label, wRecord] of Object.entries(ledger.witnesses)) {
+    if (wRecord.status === 'answered' && wRecord.output) {
+      const wOutput = wRecord.output as Record<string, unknown>;
+      if (wOutput['contextSufficient'] === false) {
+        contextInsufficientCount++;
+      }
+      const wWarnings = checkWitnessConsistency(resolvedPreset.id, label, wOutput);
+      consistencyWarnings.push(...wWarnings);
+    }
+  }
+
+  if (ledger.quorum.answered > 0 && contextInsufficientCount === ledger.quorum.answered) {
+    unanimousContextInsufficient = true;
+  }
+
+  // 10. Adjudicate if evidence or check is present
+  const evidenceList: Evidence[] = [];
+  if (checkResult) {
+    evidenceList.push(createCheckEvidence(checkResult, diffRes.meta.sha256));
+  }
+  if (options.evidence) {
+    for (const evPath of options.evidence) {
+      evidenceList.push(...loadEvidenceFile(evPath));
+    }
+  }
+
+  let adjudicationResult: Adjudication | undefined;
+  if (evidenceList.length > 0) {
+    const { valid, unbound } = validateEvidenceAgainstPlan(evidenceList, ledger.plan.fields);
+    if (unbound.length > 0) {
+      for (const u of unbound) {
+        writeErr(`Error in evidence pointer: ${u.reason}\n`);
+      }
+      return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Unbound evidence pointers' };
+    }
+    adjudicationResult = await adjudicate(ledger, valid, {
+      escalateOnReview: true,
+    });
+  }
+
+  // Compute status and exit code
+  const { status, exitCode } = computeStatusAndExitCode({
+    gating: true,
+    answeredCount: ledger.quorum.answered,
+    totalWitnesses: ledger.quorum.listed,
+    advisory: ledger.advisory,
+    adjudicationVerdict: adjudicationResult?.verdict,
+    failOn: options.failOn ?? options.repoConfig?.failOn ?? 'review-required',
+    noEpistemicExit: options.noEpistemicExit,
+    unanimousContextInsufficient,
+    truncatedDiff: diffRes.meta.truncated,
+  });
+
+  const envelope: CliEnvelope = {
+    protocol: 'dissent-cli/1',
+    exitCode,
+    status,
+    gating: true,
+    blind: true,
+    preset: {
+      id: resolvedPreset.id,
+      version: resolvedPreset.version,
+      templateHash: resolvedPreset.templateHash,
+      schemaHash: resolvedPreset.schemaHash,
+    },
+    diff: diffRes.meta,
+    contextFiles: contextRes.contextFiles,
+    contextBytes: contextRes.contextBytes,
+    blockedFiles: allBlocked,
+    authorExclusionMatched,
+    consistencyWarnings,
+    usage: ledger.usage as Record<string, unknown>,
+    ledger,
+    adjudication: adjudicationResult,
+  };
+
+  let rendered = '';
+  if (options.format === 'json' || options.repoConfig?.format === 'json') {
+    envelope.rendered = formatLedger(ledger);
+    rendered = JSON.stringify(envelope, null, 2);
+    writeOut(rendered + '\n');
+  } else {
+    rendered = formatLedger(ledger);
+    if (adjudicationResult) {
+      rendered += `\n\n## Adjudication: ${adjudicationResult.verdict.toUpperCase()}\n`;
+      rendered += `Verdict Reason: ${adjudicationResult.verdictReason}\n`;
+    }
+    if (consistencyWarnings.length > 0) {
+      rendered += '\n\n## Consistency Warnings\n';
+      for (const cw of consistencyWarnings) {
+        rendered += `- [${cw.witnessLabel}] ${cw.message}\n`;
+      }
+    }
+    writeOut(rendered + '\n');
+  }
+
+  return { exitCode, envelope, output: rendered };
+}
+
+export async function handleAsk(
+  options: AskOptions,
+  deps: CommonHandlerDeps = {}
+): Promise<{ exitCode: ExitCode; envelope?: CliEnvelope; output: string }> {
+  const cwd = deps.cwd ?? process.cwd();
+  const writeOut = deps.stdout ?? ((m: string) => process.stdout.write(m));
+  const writeErr = deps.stderr ?? ((m: string) => process.stderr.write(m));
+
+  // 1. Resolve question input
+  let questionText = options.question ?? '';
+  if (options.stdin) {
+    questionText = fs.readFileSync(0, 'utf8');
+  } else if (options.promptFile) {
+    questionText = fs.readFileSync(path.resolve(cwd, options.promptFile), 'utf8');
+  }
+
+  if (!questionText.trim()) {
+    writeErr('Error: No question prompt provided.\n');
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'No question provided' };
+  }
+
+  // 2. Optional --cmd execution for context
+  let cmdContext = '';
+  if (options.cmd) {
+    if (!options.quiet) {
+      writeErr(`[cmd] Running host command for context: ${options.cmd}\n`);
+    }
+    const cmdRes = await runCheckCommand(options.cmd, {
+      cwd,
+      timeoutMs: options.cmdTimeout ?? 30_000,
+      signal: options.signal,
+    });
+    cmdContext = `\n\n=== Command Output (${options.cmd}) ===\nExit code: ${cmdRes.exitCode}\n${cmdRes.stdout}\n${cmdRes.stderr}`;
+  }
+
+  // 3. Load context files
+  const contextRes = loadContext({
+    cwd,
+    files: options.files,
+    allowSecretFiles: options.allowSecretFiles,
+  });
+
+  // 4. Load preset
+  const presetName = options.preset ?? options.repoConfig?.preset ?? 'ask-general';
+  let resolvedPreset: ResolvedPreset;
+  try {
+    resolvedPreset = resolvePreset(presetName);
+  } catch (err) {
+    writeErr(`Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Preset error' };
+  }
+
+  const { aiSchema } = loadAndNormalizeSchema(resolvedPreset.schema, {
+    strictCoverage: resolvedPreset.strictCoverage,
+  });
+
+  // 5. Models
+  const rawWitnessList =
+    options.models ??
+    options.repoConfig?.models ??
+    (process.env['DISSENT_MODELS'] ? process.env['DISSENT_MODELS'].split(',') : []);
+
+  let parsedRoutes: ParsedWitnessRoute[];
+  try {
+    parsedRoutes = resolveWitnessRoutes(rawWitnessList);
+  } catch (err) {
+    writeErr(`Error resolving models: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Model error' };
+  }
+
+  if (options.dryRun) {
+    const dryRunOutput = {
+      dryRun: true,
+      routes: parsedRoutes,
+      contextFiles: contextRes.contextFiles,
+      contextBytes: contextRes.contextBytes,
+      preset: { id: resolvedPreset.id, version: resolvedPreset.version },
+    };
+    const rendered = JSON.stringify(dryRunOutput, null, 2);
+    writeOut(rendered + '\n');
+    return { exitCode: EXIT_CODES.CLEAN, output: rendered };
+  }
+
+  let witnessModels: Record<string, LanguageModel> = {};
+  try {
+    witnessModels = await createWitnessModels(parsedRoutes, deps.modelResolverDeps);
+  } catch (err) {
+    writeErr(`Error initializing models: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Model init error' };
+  }
+
+  const prompt = `${resolvedPreset.promptTemplate}\n\n=== Question ===\n${questionText}\n\n=== Context Files ===\n${contextRes.contextText || '(None)'}${cmdContext}`;
+
+  const corroborateFn = deps.customCorroborate ?? corroborate;
+  const timeoutMs = options.timeout ?? options.repoConfig?.timeout ?? 180_000;
+
+  let ledger: Ledger<unknown, string>;
+  try {
+    const corroborateOpts: Parameters<typeof corroborateFn>[0] = {
+      witnesses: witnessModels,
+      schema: aiSchema as any,
+      compare: resolvedPreset.compare as any,
+      prompt,
+      maxRetries: options.maxRetries ?? options.repoConfig?.maxRetries ?? 0,
+      maxConcurrency: options.maxConcurrency ?? options.repoConfig?.maxConcurrency ?? 4,
+      timeout: { totalMs: timeoutMs },
+      onWitness: (label, record) => {
+        if (!options.quiet) {
+          writeErr(`[settled] ${label}: ${record.status} (${record.durationMs}ms)\n`);
+        }
+      },
+    };
+    if (options.signal) {
+      corroborateOpts.abortSignal = options.signal;
+    }
+
+    ledger = await corroborateFn(corroborateOpts);
+  } catch (err) {
+    writeErr(`Corroborate execution failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: 'Corroborate failed' };
+  }
+
+  // Non-gating exit code computation: exit 0 as long as answered >= 1; exit 3 if answered == 0
+  const { status, exitCode } = computeStatusAndExitCode({
+    gating: false,
+    answeredCount: ledger.quorum.answered,
+    totalWitnesses: ledger.quorum.listed,
+  });
+
+  const envelope: CliEnvelope = {
+    protocol: 'dissent-cli/1',
+    exitCode,
+    status,
+    gating: false,
+    blind: false,
+    preset: {
+      id: resolvedPreset.id,
+      version: resolvedPreset.version,
+      templateHash: resolvedPreset.templateHash,
+      schemaHash: resolvedPreset.schemaHash,
+    },
+    contextFiles: contextRes.contextFiles,
+    contextBytes: contextRes.contextBytes,
+    blockedFiles: contextRes.blockedFiles,
+    authorExclusionMatched: true,
+    consistencyWarnings: [],
+    usage: ledger.usage as Record<string, unknown>,
+    ledger,
+  };
+
+  let rendered = '';
+  if (options.format === 'json' || options.repoConfig?.format === 'json') {
+    envelope.rendered = formatLedger(ledger);
+    rendered = JSON.stringify(envelope, null, 2);
+    writeOut(rendered + '\n');
+  } else {
+    rendered = formatLedger(ledger);
+    writeOut(rendered + '\n');
+  }
+
+  return { exitCode, envelope, output: rendered };
+}

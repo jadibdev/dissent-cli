@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "id": "security-audit",
+  "version": 1,
+  "description": "Rigorous security vulnerability audit focusing on real exploit vectors and severity.",
+  "strictCoverage": true,
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "contextSufficient",
+      "hasVulnerability",
+      "severity",
+      "category",
+      "exploitScenario",
+      "remediation"
+    ],
+    "properties": {
+      "contextSufficient": {
+        "type": "boolean",
+        "description": "True if sufficient threat surface, data flow, and permission context are available."
+      },
+      "hasVulnerability": {
+        "type": "boolean",
+        "description": "True if an exploitable security flaw exists."
+      },
+      "severity": {
+        "type": "string",
+        "enum": ["none", "low", "medium", "high", "critical"],
+        "description": "Assessed CVSS-style severity."
+      },
+      "category": {
+        "type": "string",
+        "enum": [
+          "none",
+          "injection",
+          "auth-authz",
+          "path-traversal",
+          "secret-leak",
+          "ssrf-rce",
+          "dos",
+          "crypto-randomness",
+          "other"
+        ],
+        "description": "Vulnerability classification."
+      },
+      "exploitScenario": {
+        "type": "string",
+        "description": "Concrete technical walkthrough of how the vulnerability could be triggered."
+      },
+      "remediation": {
+        "type": "string",
+        "description": "Recommended defensive controls, validations, or code patches."
+      }
+    }
+  },
+  "compare": {
+    "contextSufficient": { "onSplit": "warn" },
+    "hasVulnerability": { "onSplit": "critical" },
+    "severity": { "onSplit": "critical" },
+    "category": { "onSplit": "warn" },
+    "exploitScenario": { "comparator": "none" },
+    "remediation": { "comparator": "none" }
+  },
+  "promptTemplate": "You are a senior application security engineer conducting a vulnerability review.\n\nInstructions:\n1. If security context (e.g., trust boundary definitions, authentication middleware) is missing, set contextSufficient to false.\n2. Do NOT report theoretical style issues as vulnerabilities. Only report real exploit vectors.\n3. If hasVulnerability is false, severity MUST be 'none' and category MUST be 'none'.\n4. If hasVulnerability is true, provide a concrete exploit scenario and remediation."
+}

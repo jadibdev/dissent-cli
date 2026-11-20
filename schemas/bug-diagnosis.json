@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "id": "bug-diagnosis",
+  "version": 1,
+  "description": "Diagnosis of reported bugs, isolating root causes and evaluating proposed fix strategies.",
+  "strictCoverage": true,
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "contextSufficient",
+      "isConfirmedBug",
+      "rootCauseCategory",
+      "fixStrategy",
+      "rootCauseExplanation",
+      "proposedFixAndEdgeCases"
+    ],
+    "properties": {
+      "contextSufficient": {
+        "type": "boolean",
+        "description": "True if sufficient code, stack traces, and environment context are provided to diagnose the issue."
+      },
+      "isConfirmedBug": {
+        "type": "boolean",
+        "description": "True if the issue is a genuine defect/bug rather than expected behavior or misconfiguration."
+      },
+      "rootCauseCategory": {
+        "type": "string",
+        "enum": [
+          "logic-edge-case",
+          "null-undefined",
+          "type-schema-mismatch",
+          "async-race-state",
+          "config-env",
+          "external-dependency"
+        ],
+        "description": "Primary architectural category of the root cause."
+      },
+      "fixStrategy": {
+        "type": "string",
+        "enum": [
+          "local-guard",
+          "control-flow-fix",
+          "type-update",
+          "state-refactor",
+          "needs-investigation"
+        ],
+        "description": "Recommended architectural fix strategy."
+      },
+      "rootCauseExplanation": {
+        "type": "string",
+        "description": "Detailed explanation of why the bug occurs."
+      },
+      "proposedFixAndEdgeCases": {
+        "type": "string",
+        "description": "Specific code fix proposal and edge cases to test."
+      }
+    }
+  },
+  "compare": {
+    "contextSufficient": { "onSplit": "critical" },
+    "isConfirmedBug": { "onSplit": "critical" },
+    "rootCauseCategory": { "onSplit": "warn" },
+    "fixStrategy": { "onSplit": "warn" },
+    "rootCauseExplanation": { "comparator": "none" },
+    "proposedFixAndEdgeCases": { "comparator": "none" }
+  },
+  "promptTemplate": "You are an expert diagnostic engineer investigating a software defect.\n\nInstructions:\n1. If reproduction steps, stack traces, or relevant source files are absent, set contextSufficient to false and fixStrategy to 'needs-investigation'.\n2. Determine whether this is a confirmed bug in code or expected behavior.\n3. Identify the true root cause category and explain the defect accurately.\n4. Suggest the minimal, safest fix strategy and highlight edge cases."
+}

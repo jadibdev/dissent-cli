@@ -1,0 +1,200 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Ajv28 from 'ajv';
+import { jsonSchema, type Schema } from 'ai';
+
+const Ajv = (Ajv28 as unknown as { default?: typeof Ajv28 }).default ?? Ajv28;
+
+const MAX_SCHEMA_BYTES = 64 * 1024; // 64 KB
+
+export interface LoadedSchemaResult {
+  rawSchema: Record<string, unknown>;
+  normalizedSchema: Record<string, unknown>;
+  aiSchema: Schema<unknown>;
+  warnings: string[];
+}
+
+export interface SchemaLoaderOptions {
+  strictFillRequired?: boolean | undefined;
+  strictCoverage?: boolean | undefined;
+}
+
+export function normalizeStrictSchema(
+  schemaNode: unknown,
+  strictFillRequired = false,
+  pathContext = ''
+): { normalized: unknown; warnings: string[] } {
+  const warnings: string[] = [];
+
+  if (typeof schemaNode !== 'object' || schemaNode === null) {
+    return { normalized: schemaNode, warnings };
+  }
+
+  if (Array.isArray(schemaNode)) {
+    const normArr = schemaNode.map((item, idx) => {
+      const res = normalizeStrictSchema(item, strictFillRequired, `${pathContext}[${idx}]`);
+      warnings.push(...res.warnings);
+      return res.normalized;
+    });
+    return { normalized: normArr, warnings };
+  }
+
+  const obj = { ...(schemaNode as Record<string, unknown>) };
+
+  // Detect remote $ref
+  if (typeof obj['$ref'] === 'string') {
+    if (obj['$ref'].startsWith('http://') || obj['$ref'].startsWith('https://')) {
+      throw new Error(`Security error: Remote schema references ($ref) are prohibited: ${obj['$ref']}`);
+    }
+  }
+
+  // Detect $async
+  if (obj['$async'] === true) {
+    throw new Error('Async schemas ($async) are not supported.');
+  }
+
+  // If this node is an object
+  if (obj['type'] === 'object' || obj['properties']) {
+    obj['type'] = 'object';
+    if (obj['additionalProperties'] === undefined) {
+      obj['additionalProperties'] = false;
+    }
+
+    if (obj['properties'] && typeof obj['properties'] === 'object') {
+      const props = { ...(obj['properties'] as Record<string, unknown>) };
+      const propKeys = Object.keys(props);
+      const reqList = Array.isArray(obj['required']) ? [...(obj['required'] as string[])] : [];
+      const reqSet = new Set(reqList);
+
+      const missingRequired = propKeys.filter((k) => !reqSet.has(k));
+
+      if (missingRequired.length > 0) {
+        if (strictFillRequired) {
+          for (const missingKey of missingRequired) {
+            reqList.push(missingKey);
+            // make property nullable: type = [type, 'null'] or anyOf
+            const pVal = props[missingKey];
+            if (typeof pVal === 'object' && pVal !== null) {
+              const pObj = { ...(pVal as Record<string, unknown>) };
+              if (typeof pObj['type'] === 'string' && pObj['type'] !== 'null') {
+                pObj['type'] = [pObj['type'], 'null'];
+              }
+              props[missingKey] = pObj;
+            }
+          }
+          obj['required'] = reqList;
+          warnings.push(
+            `Strict-mode normalized: Added missing properties to required: ${missingRequired.join(', ')}`
+          );
+        } else {
+          throw new Error(
+            `Strict JSON Schema error at '${pathContext || 'root'}': All object properties must be listed in 'required' for provider strict mode. Missing: ${missingRequired.join(', ')}. Use --strict-fill-required to automatically allow null for optional properties.`
+          );
+        }
+      }
+
+      // Recursively normalize children
+      for (const [k, child] of Object.entries(props)) {
+        const res = normalizeStrictSchema(child, strictFillRequired, pathContext ? `${pathContext}.${k}` : k);
+        warnings.push(...res.warnings);
+        props[k] = res.normalized;
+      }
+      obj['properties'] = props;
+    }
+  }
+
+  // If array items
+  if (obj['items']) {
+    const res = normalizeStrictSchema(obj['items'], strictFillRequired, `${pathContext}.items`);
+    warnings.push(...res.warnings);
+    obj['items'] = res.normalized;
+  }
+
+  return { normalized: obj, warnings };
+}
+
+export function loadAndNormalizeSchema(
+  rawInput: string | Record<string, unknown>,
+  options: SchemaLoaderOptions = {}
+): LoadedSchemaResult {
+  let rawJsonStr: string;
+  let parsed: unknown;
+
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      rawJsonStr = trimmed;
+    } else {
+      // Treat as file path
+      const filePath = path.resolve(trimmed);
+      if (!fs.existsSync(filePath)) {
+        throw new Error(`Schema file not found at: ${filePath}`);
+      }
+      rawJsonStr = fs.readFileSync(filePath, 'utf8');
+    }
+    if (Buffer.byteLength(rawJsonStr, 'utf8') > MAX_SCHEMA_BYTES) {
+      throw new Error(`Schema exceeds maximum allowed size of 64 KB (${Buffer.byteLength(rawJsonStr, 'utf8')} bytes).`);
+    }
+    parsed = JSON.parse(rawJsonStr);
+  } else {
+    rawJsonStr = JSON.stringify(rawInput);
+    if (Buffer.byteLength(rawJsonStr, 'utf8') > MAX_SCHEMA_BYTES) {
+      throw new Error(`Schema exceeds maximum allowed size of 64 KB (${Buffer.byteLength(rawJsonStr, 'utf8')} bytes).`);
+    }
+    parsed = JSON.parse(rawJsonStr); // deep clone
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('Schema must be a JSON object with root type: "object".');
+  }
+
+  const rawSchema = parsed as Record<string, unknown>;
+
+  if (rawSchema['type'] && rawSchema['type'] !== 'object') {
+    throw new Error(`Schema root 'type' must be 'object', got '${String(rawSchema['type'])}'.`);
+  }
+
+  if (!rawSchema['properties'] && !rawSchema['type']) {
+    throw new Error("Schema root missing 'properties' object.");
+  }
+
+  const { normalized, warnings } = normalizeStrictSchema(
+    rawSchema,
+    options.strictFillRequired ?? false,
+    ''
+  );
+
+  const normalizedSchema = normalized as Record<string, unknown>;
+
+  // Compile Ajv validator
+  const AjvClass = Ajv as unknown as new (opts?: Record<string, unknown>) => {
+    compile: (schema: unknown) => { (val: unknown): boolean; errors?: Array<{ message?: string }> };
+    errorsText: (errors?: Array<{ message?: string }>) => string;
+  };
+  const ajv = new AjvClass({ allErrors: true, strict: false });
+  let ajvValidateFn: ReturnType<typeof ajv.compile>;
+  try {
+    ajvValidateFn = ajv.compile(normalizedSchema);
+  } catch (err) {
+    throw new Error(`Failed to compile JSON Schema with Ajv: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Wrap in ai jsonSchema with bound Ajv validation
+  const aiSchema = jsonSchema(normalizedSchema, {
+    validate: (val: unknown) => {
+      const valid = ajvValidateFn(val);
+      if (valid) {
+        return { success: true, value: val };
+      }
+      const errText = ajv.errorsText(ajvValidateFn.errors);
+      return { success: false, error: new Error(`JSON Schema validation failed: ${errText}`) };
+    },
+  });
+
+  return {
+    rawSchema,
+    normalizedSchema,
+    aiSchema,
+    warnings,
+  };
+}

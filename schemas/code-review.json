@@ -1,0 +1,92 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "id": "code-review",
+  "version": 1,
+  "description": "Thorough code review focusing on correctness, security, test integrity, and regressions.",
+  "strictCoverage": true,
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "contextSufficient",
+      "hasBlockingIssue",
+      "weakensTests",
+      "changesPublicApi",
+      "securityConcern",
+      "introducesRegressionRisk",
+      "missingTests",
+      "affectedAreas",
+      "summary",
+      "blockingIssues"
+    ],
+    "properties": {
+      "contextSufficient": {
+        "type": "boolean",
+        "description": "True if sufficient context/callers are provided to evaluate the change; false if essential caller/callee context is missing."
+      },
+      "hasBlockingIssue": {
+        "type": "boolean",
+        "description": "True if there is a blocking bug, security vulnerability, behavioral flaw, or test failure that must prevent merging."
+      },
+      "weakensTests": {
+        "type": "boolean",
+        "description": "True if test coverage is reduced, assertions removed, tests disabled (.skip/.only/.todo), or expected verifications deleted."
+      },
+      "changesPublicApi": {
+        "type": "boolean",
+        "description": "True if exported functions, types, interfaces, CLI flags, or public contracts are modified, added, or removed."
+      },
+      "securityConcern": {
+        "type": "boolean",
+        "description": "True if potential injection, auth bypass, secret leakage, unvalidated inputs, or permission issues exist."
+      },
+      "introducesRegressionRisk": {
+        "type": "string",
+        "enum": ["low", "medium", "high"],
+        "description": "Assessment of likelihood and blast radius of regressions in existing functionality."
+      },
+      "missingTests": {
+        "type": "boolean",
+        "description": "True if new functionality or critical bug fixes lack accompanying automated test cases."
+      },
+      "affectedAreas": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "public-api",
+            "auth-security",
+            "state-concurrency",
+            "error-handling",
+            "types-schema",
+            "tests",
+            "config-build",
+            "docs"
+          ]
+        },
+        "description": "Specific domains touched by or impacted by the change."
+      },
+      "summary": {
+        "type": "string",
+        "description": "Concise summary of findings and overall evaluation."
+      },
+      "blockingIssues": {
+        "type": "string",
+        "description": "Detailed explanation of any blocking issues, or empty string if none."
+      }
+    }
+  },
+  "compare": {
+    "contextSufficient": { "onSplit": "warn" },
+    "hasBlockingIssue": { "onSplit": "critical" },
+    "weakensTests": { "onSplit": "critical" },
+    "changesPublicApi": { "onSplit": "warn" },
+    "securityConcern": { "onSplit": "critical" },
+    "introducesRegressionRisk": { "onSplit": "warn" },
+    "missingTests": { "onSplit": "warn" },
+    "affectedAreas": { "comparator": "set", "onSplit": "warn" },
+    "summary": { "comparator": "none" },
+    "blockingIssues": { "comparator": "none" }
+  },
+  "promptTemplate": "You are an expert code reviewer performing an independent, non-sycophantic evaluation of the provided code diff and context.\n\nInstructions:\n1. If critical caller or callee context is missing to verify safety, set contextSufficient to false rather than guessing.\n2. Do NOT hallucinate issues. If the code is solid, set hasBlockingIssue to false and securityConcern to false.\n3. If you find a blocking defect, you MUST set hasBlockingIssue to true and detail it in blockingIssues.\n4. If existing tests were deleted, bypassed, skipped, or assertions weakened, set weakensTests to true.\n5. Answer strictly according to the output schema."
+}

@@ -15,10 +15,12 @@ import { loadAndNormalizeSchema } from "./schema-loader.js";
 import {
   resolveWitnessRoutes,
   createWitnessModels,
+  normalizeAuthorModel,
   type ModelResolverDeps,
   type ParsedWitnessRoute,
 } from "./models.js";
 import { runCheckCommand, type CheckRunResult } from "./check-runner.js";
+import { createIsolatedWorktree, type WorktreeSession } from "./worktree.js";
 import {
   createCheckEvidence,
   loadEvidenceFile,
@@ -48,6 +50,7 @@ export interface ReviewOptions {
   pr?: string | undefined;
   patchFile?: string | undefined;
   stdin?: boolean | undefined;
+  worktree?: boolean | undefined;
   models?: string[] | undefined;
   preset?: string | undefined;
   schema?: string | undefined;
@@ -99,19 +102,32 @@ export interface AskOptions {
   repoConfig?: RepoConfig | undefined;
 }
 
+export interface AdjudicateOptions {
+  ledgerPath: string;
+  evidence?: string[] | undefined;
+  check?: string | undefined;
+  checkCwd?: string | undefined;
+  requireOfflineReceipt?: boolean | undefined;
+  escalateOnReview?: boolean | undefined;
+  format?: "text" | "json" | undefined;
+  noEpistemicExit?: boolean | undefined;
+  quiet?: boolean | undefined;
+  signal?: AbortSignal | undefined;
+}
+
 export interface CliEnvelope {
   protocol: "dissent-cli/1";
   exitCode: ExitCode;
   status: CliStatus;
   gating: boolean;
   blind: boolean;
-  preset: { id: string; version: number; templateHash: string; schemaHash?: string };
+  preset?: { id: string; version: number; templateHash: string; schemaHash?: string } | undefined;
   diff?: LoadedDiffResult["meta"] | undefined;
-  contextFiles: string[];
-  contextBytes: number;
-  blockedFiles: string[];
-  authorExclusionMatched: boolean;
-  consistencyWarnings: ConsistencyWarning[];
+  contextFiles?: string[] | undefined;
+  contextBytes?: number | undefined;
+  blockedFiles?: string[] | undefined;
+  authorExclusionMatched?: boolean | undefined;
+  consistencyWarnings?: ConsistencyWarning[] | undefined;
   usage?: Record<string, unknown> | undefined;
   ledger?: unknown;
   adjudication?: unknown;
@@ -145,9 +161,9 @@ export async function handleReview(
 
   // 2. Revision safety check for --check
   if (options.check) {
-    if (options.pr || options.patchFile || options.stdin) {
+    if ((options.pr || options.patchFile || options.stdin) && !options.worktree) {
       writeErr(
-        `Error: Cannot run --check against external or patch diffs (${targetFlags.join(", ")}) without an isolated worktree checkout.\n`,
+        `Error: Cannot run --check against external or patch diffs (${targetFlags.join(", ")}) without an isolated worktree checkout. Pass --worktree to run in a temporary worktree.\n`,
       );
       return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Invalid --check target" };
     }
@@ -235,7 +251,7 @@ export async function handleReview(
   }
 
   // Author exclusion setup
-  const authorModels = options.authorModel ? [options.authorModel.trim()] : [];
+  const authorModels = options.authorModel ? [normalizeAuthorModel(options.authorModel)] : [];
   const excludeAuthor = options.authorModel ? (options.excludeAuthor ?? true) : false;
 
   let witnessModels: Record<string, LanguageModel> = {};
@@ -270,11 +286,38 @@ export async function handleReview(
     if (!options.quiet) {
       writeErr(`[check] Running command: ${options.check}\n`);
     }
-    checkResult = await runCheckCommand(options.check, {
-      cwd,
-      timeoutMs: options.timeout ?? 60_000,
-      signal: options.signal,
-    });
+
+    let checkCwd = cwd;
+    let worktreeSession: WorktreeSession | undefined;
+    if (options.worktree && (options.pr || options.patchFile || options.stdin)) {
+      try {
+        worktreeSession = await createIsolatedWorktree({
+          cwd,
+          baseRef: options.base,
+          pr: options.pr,
+          patchText: options.patchFile || options.stdin ? diffRes.diffText : undefined,
+        });
+        checkCwd = worktreeSession.worktreePath;
+      } catch (err) {
+        writeErr(
+          `Error setting up isolated worktree for check: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+        return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Worktree setup error" };
+      }
+    }
+
+    try {
+      checkResult = await runCheckCommand(options.check, {
+        cwd: checkCwd,
+        timeoutMs: options.timeout ?? 60_000,
+        signal: options.signal,
+      });
+    } finally {
+      if (worktreeSession) {
+        await worktreeSession.cleanup();
+      }
+    }
+
     if (!options.quiet) {
       writeErr(
         `[check] Outcome: ${checkResult.outcome} (exit ${checkResult.exitCode}, ${checkResult.durationMs}ms)\n`,
@@ -600,4 +643,176 @@ export async function handleAsk(
   }
 
   return { exitCode, envelope, output: rendered };
+}
+
+export async function handleAdjudicate(
+  options: AdjudicateOptions,
+  deps: CommonHandlerDeps = {},
+): Promise<{
+  exitCode: ExitCode;
+  envelope?: CliEnvelope | undefined;
+  output: string;
+  adjudication?: Adjudication | undefined;
+}> {
+  const cwd = deps.cwd ?? process.cwd();
+  const writeOut = deps.stdout ?? ((m: string) => process.stdout.write(m));
+  const writeErr = deps.stderr ?? ((m: string) => process.stderr.write(m));
+
+  // 1. Guard against incompatible options: --require-offline-receipt with --check
+  if (options.requireOfflineReceipt && options.check) {
+    writeErr(
+      "Error: Cannot use --require-offline-receipt with local --check (local checks do not mint offline-verification-v1 receipts).\n",
+    );
+    return {
+      exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      output: "Incompatible options: --require-offline-receipt with --check",
+    };
+  }
+
+  // 2. Validate ledger file existence
+  const fullLedgerPath = path.resolve(cwd, options.ledgerPath);
+  if (!fs.existsSync(fullLedgerPath)) {
+    writeErr(`Error: Ledger file not found at '${fullLedgerPath}'.\n`);
+    return {
+      exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      output: "Ledger file not found",
+    };
+  }
+
+  // 3. Parse ledger file
+  let ledger: Ledger<unknown, string>;
+  try {
+    const raw = fs.readFileSync(fullLedgerPath, "utf8");
+    ledger = JSON.parse(raw) as Ledger<unknown, string>;
+  } catch (err) {
+    writeErr(`Error parsing ledger file: ${err instanceof Error ? err.message : String(err)}\n`);
+    return {
+      exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      output: "Invalid ledger JSON",
+    };
+  }
+
+  if (!ledger.plan || !ledger.witnesses || !ledger.quorum) {
+    writeErr("Error: Provided file is not a valid Dissent ledger.\n");
+    return {
+      exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      output: "Invalid Dissent ledger format",
+    };
+  }
+
+  // 4. Load evidence files
+  const evidenceList: Evidence[] = [];
+  if (options.evidence && options.evidence.length > 0) {
+    for (const evPath of options.evidence) {
+      try {
+        const loaded = loadEvidenceFile(evPath);
+        evidenceList.push(...loaded);
+      } catch (err) {
+        writeErr(
+          `Error loading evidence file '${evPath}': ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+        return {
+          exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          output: "Evidence load error",
+        };
+      }
+    }
+  }
+
+  // 5. Run --check if provided
+  if (options.check) {
+    if (!options.quiet) {
+      writeErr(`[check] Running command: ${options.check}\n`);
+    }
+    const checkResult = await runCheckCommand(options.check, {
+      cwd: options.checkCwd ?? cwd,
+      signal: options.signal,
+    });
+    if (!options.quiet) {
+      writeErr(
+        `[check] Outcome: ${checkResult.outcome} (exit ${checkResult.exitCode}, ${checkResult.durationMs}ms)\n`,
+      );
+    }
+    const diffSha = ((ledger as any).diff?.sha256 ?? "") as string;
+    const checkEv = createCheckEvidence(checkResult, diffSha);
+    evidenceList.push(checkEv);
+  }
+
+  if (evidenceList.length === 0) {
+    writeErr(
+      "Error: At least one --evidence file or --check command must be provided for adjudication.\n",
+    );
+    return {
+      exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      output: "No evidence provided",
+    };
+  }
+
+  // 6. Post-validate evidence against plan fields
+  const validation = validateEvidenceAgainstPlan(
+    evidenceList,
+    ledger.plan.fields as Record<string, unknown>,
+  );
+  if (validation.unbound.length > 0) {
+    const reasons = validation.unbound.map((u) => u.reason).join("; ");
+    writeErr(`Error: Unbound evidence pointer(s): ${reasons}\n`);
+    return {
+      exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      output: `Unbound evidence pointers: ${reasons}`,
+    };
+  }
+
+  // 7. Adjudicate
+  let adjudicationResult: Adjudication;
+  try {
+    adjudicationResult = await adjudicate(ledger, evidenceList, {
+      escalateOnReview: options.escalateOnReview ?? true,
+    });
+  } catch (err) {
+    writeErr(`Adjudication failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return {
+      exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      output: "Adjudication failed",
+    };
+  }
+
+  // 8. Compute exit code
+  const { status, exitCode } = computeStatusAndExitCode({
+    gating: true,
+    answeredCount: ledger.quorum.answered,
+    totalWitnesses: ledger.quorum.listed,
+    adjudicationVerdict: adjudicationResult.verdict,
+    noEpistemicExit: options.noEpistemicExit,
+  });
+
+  const envelope: CliEnvelope = {
+    protocol: "dissent-cli/1",
+    exitCode,
+    status,
+    gating: true,
+    blind: true,
+    authorExclusionMatched: true,
+    consistencyWarnings: [],
+    ledger,
+    adjudication: adjudicationResult,
+  };
+
+  let rendered = "";
+  if (options.format === "json") {
+    rendered = JSON.stringify(envelope, null, 2);
+    writeOut(rendered + "\n");
+  } else {
+    rendered =
+      `## Dissent Adjudication Report\n\n` +
+      `- **Verdict:** ${adjudicationResult.verdict.toUpperCase()}\n` +
+      `- **Status:** ${status}\n` +
+      `- **Exit code:** ${exitCode}\n` +
+      `- **Evidence items evaluated:** ${evidenceList.length}\n` +
+      `- **Settlements (${adjudicationResult.settlements.length}):** ${adjudicationResult.settlements.map((s) => s.path).join(", ") || "none"}\n` +
+      `- **Conflicts (${adjudicationResult.conflicts.length}):** ${adjudicationResult.conflicts.map((c) => c.path).join(", ") || "none"}\n\n` +
+      formatLedger(ledger, { adjudication: adjudicationResult });
+    writeOut(rendered + "\n");
+  }
+
+  return { exitCode, envelope, output: rendered, adjudication: adjudicationResult };
 }

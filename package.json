@@ -48,6 +48,12 @@
     "format": "oxfmt src schemas tsdown.config.ts vitest.config.ts"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "4.0.101",
+    "@ai-sdk/gateway": "4.0.141",
+    "@ai-sdk/google": "4.0.116",
+    "@ai-sdk/openai": "4.0.113",
+    "@ai-sdk/openai-compatible": "^3.0.93",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "ai": "^7.0.168",
     "ajv": "^8.17.1",
     "commander": "^13.1.0",
@@ -55,10 +61,6 @@
     "zod": "^4.1.8"
   },
   "devDependencies": {
-    "@ai-sdk/anthropic": "4.0.101",
-    "@ai-sdk/gateway": "4.0.141",
-    "@ai-sdk/google": "4.0.116",
-    "@ai-sdk/openai": "4.0.113",
     "@changesets/cli": "2.27.10",
     "@types/node": "22.19.19",
     "oxfmt": "^0.41.0",

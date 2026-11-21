@@ -39,6 +39,21 @@ export interface ModelResolverDeps {
     | undefined;
 }
 
+export function translateDirectModelId(provider: string, modelId: string): string {
+  const prov = provider.toLowerCase();
+  if (prov === "anthropic") {
+    // Anthropic direct model IDs use dashes rather than dots (e.g. claude-3-5-sonnet, claude-3-7-sonnet)
+    return modelId.replace(/\./g, "-");
+  }
+  return modelId;
+}
+
+export function normalizeAuthorModel(authorModel: string): string {
+  let clean = authorModel.trim();
+  clean = clean.replace(/^(gateway|direct):/, "");
+  return clean;
+}
+
 export function sanitizeAutoLabel(raw: string): string {
   // strip gateway: / direct:
   let clean = raw.replace(/^(gateway|direct):/, "");
@@ -159,30 +174,67 @@ export async function createWitnessModels(
     } else if (route.scheme === "direct") {
       // Direct provider routing
       const prov = route.provider.toLowerCase();
+      const translatedModelId = translateDirectModelId(prov, route.modelId);
       if (prov === "openai") {
         const key = env["OPENAI_API_KEY"];
-        if (!key)
+        if (!key) {
           throw new Error(
             `Missing environment variable 'OPENAI_API_KEY' for direct route '${route.route}'.`,
           );
+        }
         const { createOpenAI } = await import("@ai-sdk/openai");
-        out[route.label] = createOpenAI({ apiKey: key })(route.modelId);
+        const baseURL = env["OPENAI_BASE_URL"];
+        out[route.label] = createOpenAI({ apiKey: key, ...(baseURL ? { baseURL } : {}) })(
+          translatedModelId,
+        );
       } else if (prov === "anthropic") {
         const key = env["ANTHROPIC_API_KEY"];
-        if (!key)
+        if (!key) {
           throw new Error(
             `Missing environment variable 'ANTHROPIC_API_KEY' for direct route '${route.route}'.`,
           );
+        }
         const { createAnthropic } = await import("@ai-sdk/anthropic");
-        out[route.label] = createAnthropic({ apiKey: key })(route.modelId);
+        const baseURL = env["ANTHROPIC_BASE_URL"];
+        out[route.label] = createAnthropic({ apiKey: key, ...(baseURL ? { baseURL } : {}) })(
+          translatedModelId,
+        );
       } else if (prov === "google") {
         const key = env["GOOGLE_GENERATIVE_AI_API_KEY"];
-        if (!key)
+        if (!key) {
           throw new Error(
             `Missing environment variable 'GOOGLE_GENERATIVE_AI_API_KEY' for direct route '${route.route}'.`,
           );
+        }
         const { createGoogleGenerativeAI } = await import("@ai-sdk/google");
-        out[route.label] = createGoogleGenerativeAI({ apiKey: key })(route.modelId);
+        const baseURL = env["GOOGLE_BASE_URL"];
+        out[route.label] = createGoogleGenerativeAI({
+          apiKey: key,
+          ...(baseURL ? { baseURL } : {}),
+        })(translatedModelId);
+      } else if (prov === "openai-compatible" || prov === "ollama" || prov === "vllm") {
+        const { createOpenAICompatible } = await import("@ai-sdk/openai-compatible");
+        let baseURL = env["OPENAI_BASE_URL"];
+        let apiKey = env["OPENAI_API_KEY"] ?? "dummy";
+        if (prov === "ollama") {
+          baseURL = env["OLLAMA_BASE_URL"] ?? baseURL ?? "http://localhost:11434/v1";
+        } else if (prov === "vllm") {
+          baseURL = env["VLLM_BASE_URL"] ?? baseURL ?? "http://localhost:8000/v1";
+        }
+        if (!baseURL && prov === "openai-compatible") {
+          baseURL = env["OPENAI_COMPATIBLE_BASE_URL"];
+        }
+        if (!baseURL) {
+          throw new Error(
+            `Missing baseURL configuration (OPENAI_BASE_URL or OPENAI_COMPATIBLE_BASE_URL) for direct route '${route.route}'.`,
+          );
+        }
+        const client = createOpenAICompatible({
+          name: prov,
+          baseURL,
+          apiKey,
+        });
+        out[route.label] = client(translatedModelId);
       } else {
         throw new Error(`Unsupported direct provider '${prov}' for route '${route.route}'.`);
       }

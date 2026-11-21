@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DissentConfig",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "preset": {
+      "type": "string"
+    },
+    "format": {
+      "type": "string",
+      "enum": ["text", "json"]
+    },
+    "failOn": {
+      "type": "string",
+      "enum": ["clear", "warnings", "review-required"]
+    },
+    "timeout": {
+      "type": "number",
+      "minimum": 1000
+    },
+    "maxRetries": {
+      "type": "number",
+      "minimum": 0
+    },
+    "maxConcurrency": {
+      "type": "number",
+      "minimum": 1
+    },
+    "maxOutputTokens": {
+      "type": "number",
+      "minimum": 1
+    },
+    "maxDiffBytes": {
+      "type": "number",
+      "minimum": 1
+    },
+    "maxContextBytes": {
+      "type": "number",
+      "minimum": 1
+    },
+    "compare": {
+      "type": "object"
+    },
+    "schema": {
+      "type": ["string", "object"]
+    },
+    "ignorePatterns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cmd": {
+      "type": "string"
+    },
+    "baseURL": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

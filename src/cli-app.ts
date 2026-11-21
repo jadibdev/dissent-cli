@@ -2,10 +2,13 @@ import { Command } from "commander";
 import {
   handleReview,
   handleAsk,
+  handleAdjudicate,
   type CommonHandlerDeps,
   type ReviewOptions,
   type AskOptions,
+  type AdjudicateOptions,
 } from "./core/handlers.js";
+import { runInit } from "./core/init.js";
 import { loadConfig } from "./core/config.js";
 import { listAvailablePresets, resolvePreset } from "./core/presets.js";
 import { EXIT_CODES } from "./core/exit-codes.js";
@@ -75,6 +78,7 @@ export function createCli(deps: CliDeps = {}): Command {
       4096,
     )
     .option("--dry-run", "Preview routes, context, and diff without making network calls")
+    .option("--worktree", "Run checks inside an isolated temporary git worktree")
     .option("-q, --quiet", "Suppress progress stderr messages")
     .option("--trust-repo-config", "Trust repo-local .dissentrc.json sensitive overrides")
     .action(async (target, cmdOpts) => {
@@ -98,6 +102,7 @@ export function createCli(deps: CliDeps = {}): Command {
         pr: cmdOpts.pr,
         patchFile,
         stdin,
+        worktree: cmdOpts.worktree,
         models: cmdOpts.models,
         preset: cmdOpts.preset,
         schema: cmdOpts.schema,
@@ -206,6 +211,54 @@ export function createCli(deps: CliDeps = {}): Command {
           program.setOptionValue("_exitCode", EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
         }
       }
+    });
+
+  // dissent-cli adjudicate <ledger>
+  program
+    .command("adjudicate <ledger>")
+    .description("Reconcile deterministic evidence and checks against a saved Dissent ledger")
+    .option("--evidence <paths...>", "Attach external evidence JSON files")
+    .option("--check <cmd>", "Run local verification check command")
+    .option("--check-cwd <path>", "Working directory for --check")
+    .option("--require-offline-receipt", "Require offline-verification-v1 receipts")
+    .option("--escalate-on-review", "Escalate advisory to review-required", true)
+    .option("--no-escalate-on-review", "Do not escalate advisory")
+    .option("--format <format>", "Output format: text | json", "text")
+    .option("--no-epistemic-exit", "Suppress epistemic exit code 2 to 0")
+    .option("-q, --quiet", "Suppress progress stderr messages")
+    .action(async (ledger, cmdOpts) => {
+      const adjudicateOpts: AdjudicateOptions = {
+        ledgerPath: ledger,
+        evidence: cmdOpts.evidence,
+        check: cmdOpts.check,
+        checkCwd: cmdOpts.checkCwd,
+        requireOfflineReceipt: cmdOpts.requireOfflineReceipt,
+        escalateOnReview: cmdOpts.escalateOnReview,
+        format: cmdOpts.format,
+        noEpistemicExit: cmdOpts.noEpistemicExit,
+        quiet: cmdOpts.quiet,
+      };
+      const result = await handleAdjudicate(adjudicateOpts, deps);
+      program.setOptionValue("_exitCode", result.exitCode);
+    });
+
+  // dissent-cli init
+  program
+    .command("init")
+    .description("Initialize .dissentrc.json configuration file")
+    .option("-y, --yes", "Accept default values non-interactively", false)
+    .option("-f, --force", "Overwrite existing configuration file", false)
+    .option("-g, --global", "Write to global user configuration directory", false)
+    .action((cmdOpts) => {
+      const res = runInit(
+        {
+          yes: cmdOpts.yes,
+          force: cmdOpts.force,
+          global: cmdOpts.global,
+        },
+        deps,
+      );
+      program.setOptionValue("_exitCode", res.exitCode);
     });
 
   return program;

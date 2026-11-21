@@ -171,7 +171,7 @@ export async function handleReview(
     return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Diff load error" };
   }
 
-  if (!diffRes.diffText.trim()) {
+  if (!diffRes.diffText.trim() && !options.dryRun) {
     writeErr(
       "Error: No reviewable changes found in target diff after secret/lockfile filtering.\n",
     );

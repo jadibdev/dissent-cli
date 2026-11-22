@@ -54,6 +54,22 @@ export function normalizeAuthorModel(authorModel: string): string {
   return clean;
 }
 
+export function matchesAuthorModel(route: ParsedWitnessRoute, authorModel: string): boolean {
+  const normAuthor = normalizeAuthorModel(authorModel).toLowerCase();
+  if (!normAuthor) return false;
+  const normDash = (s: string) => s.replace(/\./g, "-").toLowerCase();
+
+  if (route.route.toLowerCase() === normAuthor || normDash(route.route) === normDash(normAuthor)) {
+    return true;
+  }
+  if (!normAuthor.includes("/")) {
+    return (
+      route.modelId.toLowerCase() === normAuthor || normDash(route.modelId) === normDash(normAuthor)
+    );
+  }
+  return false;
+}
+
 export function sanitizeAutoLabel(raw: string): string {
   // strip gateway: / direct:
   let clean = raw.replace(/^(gateway|direct):/, "");
@@ -95,7 +111,11 @@ export function parseWitnessString(rawInput: string): {
 }
 
 export function resolveWitnessRoutes(rawWitnessStrings: string[]): ParsedWitnessRoute[] {
-  const inputs = rawWitnessStrings.length > 0 ? rawWitnessStrings : DEFAULT_MODEL_POOL;
+  const normalizedInputs = rawWitnessStrings
+    .flatMap((s) => s.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const inputs = normalizedInputs.length > 0 ? normalizedInputs : DEFAULT_MODEL_POOL;
   const usedLabels = new Set<string>();
   const results: ParsedWitnessRoute[] = [];
 
@@ -214,19 +234,21 @@ export async function createWitnessModels(
         })(translatedModelId);
       } else if (prov === "openai-compatible" || prov === "ollama" || prov === "vllm") {
         const { createOpenAICompatible } = await import("@ai-sdk/openai-compatible");
-        let baseURL = env["OPENAI_BASE_URL"];
-        let apiKey = env["OPENAI_API_KEY"] ?? "dummy";
+        let baseURL: string | undefined;
+        let apiKey: string;
         if (prov === "ollama") {
-          baseURL = env["OLLAMA_BASE_URL"] ?? baseURL ?? "http://localhost:11434/v1";
+          baseURL = env["OLLAMA_BASE_URL"] ?? "http://localhost:11434/v1";
+          apiKey = env["OLLAMA_API_KEY"] ?? "ollama";
         } else if (prov === "vllm") {
-          baseURL = env["VLLM_BASE_URL"] ?? baseURL ?? "http://localhost:8000/v1";
-        }
-        if (!baseURL && prov === "openai-compatible") {
+          baseURL = env["VLLM_BASE_URL"] ?? "http://localhost:8000/v1";
+          apiKey = env["VLLM_API_KEY"] ?? "vllm";
+        } else {
           baseURL = env["OPENAI_COMPATIBLE_BASE_URL"];
+          apiKey = env["OPENAI_COMPATIBLE_API_KEY"] ?? "dummy";
         }
         if (!baseURL) {
           throw new Error(
-            `Missing baseURL configuration (OPENAI_BASE_URL or OPENAI_COMPATIBLE_BASE_URL) for direct route '${route.route}'.`,
+            `Missing baseURL configuration (OPENAI_COMPATIBLE_BASE_URL) for direct route '${route.route}'.`,
           );
         }
         const client = createOpenAICompatible({

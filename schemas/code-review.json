@@ -88,5 +88,13 @@
     "summary": { "comparator": "none" },
     "blockingIssues": { "comparator": "none" }
   },
+  "gate": {
+    "quorum": "any",
+    "anyOf": [
+      [{ "field": "hasBlockingIssue", "equals": true }],
+      [{ "field": "securityConcern", "equals": true }],
+      [{ "field": "weakensTests", "equals": true }]
+    ]
+  },
   "promptTemplate": "You are an expert code reviewer performing an independent, non-sycophantic evaluation of the provided code diff and context.\n\nInstructions:\n1. If critical caller or callee context is missing to verify safety, set contextSufficient to false rather than guessing.\n2. Do NOT hallucinate issues. If the code is solid, set hasBlockingIssue to false and securityConcern to false.\n3. If you find a blocking defect, you MUST set hasBlockingIssue to true and detail it in blockingIssues.\n4. If existing tests were deleted, bypassed, skipped, or assertions weakened, set weakensTests to true.\n5. Answer strictly according to the output schema."
 }

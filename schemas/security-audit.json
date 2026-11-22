@@ -62,5 +62,14 @@
     "exploitScenario": { "comparator": "none" },
     "remediation": { "comparator": "none" }
   },
+  "gate": {
+    "quorum": "any",
+    "anyOf": [
+      [
+        { "field": "hasVulnerability", "equals": true },
+        { "field": "severity", "in": ["high", "critical"] }
+      ]
+    ]
+  },
   "promptTemplate": "You are a senior application security engineer conducting a vulnerability review.\n\nInstructions:\n1. If security context (e.g., trust boundary definitions, authentication middleware) is missing, set contextSufficient to false.\n2. Do NOT report theoretical style issues as vulnerabilities. Only report real exploit vectors.\n3. If hasVulnerability is false, severity MUST be 'none' and category MUST be 'none'.\n4. If hasVulnerability is true, provide a concrete exploit scenario and remediation."
 }

@@ -1,21 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import {
   corroborate,
   adjudicate,
   formatLedger,
+  DissentArgumentError,
   type Evidence,
   type Ledger,
   type Adjudication,
 } from "dissent";
 import type { LanguageModel } from "ai";
 import { loadDiff, loadContext, type LoadedDiffResult } from "./context-loader.js";
-import { resolvePreset, type ResolvedPreset } from "./presets.js";
+import { resolvePreset, evaluateVerdictGate, type ResolvedPreset } from "./presets.js";
 import { loadAndNormalizeSchema } from "./schema-loader.js";
 import {
   resolveWitnessRoutes,
   createWitnessModels,
   normalizeAuthorModel,
+  matchesAuthorModel,
   type ModelResolverDeps,
   type ParsedWitnessRoute,
 } from "./models.js";
@@ -54,6 +57,9 @@ export interface ReviewOptions {
   models?: string[] | undefined;
   preset?: string | undefined;
   schema?: string | undefined;
+  option?: string[] | undefined;
+  strictFillRequired?: boolean | undefined;
+  strictCoverage?: boolean | undefined;
   files?: string[] | undefined;
   contextMode?: "changed-files" | "diff-only" | undefined;
   check?: string | undefined;
@@ -67,6 +73,8 @@ export interface ReviewOptions {
   maxDiffBytes?: number | undefined;
   maxContextBytes?: number | undefined;
   allowTruncate?: boolean | undefined;
+  includeLockfiles?: boolean | undefined;
+  saveLedger?: string | undefined;
   allowSecretFiles?: string[] | undefined;
   timeout?: number | undefined;
   maxRetries?: number | undefined;
@@ -76,6 +84,7 @@ export interface ReviewOptions {
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
   repoConfig?: RepoConfig | undefined;
+  configOverrides?: string[] | undefined;
 }
 
 export interface AskOptions {
@@ -87,6 +96,9 @@ export interface AskOptions {
   models?: string[] | undefined;
   preset?: string | undefined;
   schema?: string | undefined;
+  option?: string[] | undefined;
+  strictFillRequired?: boolean | undefined;
+  strictCoverage?: boolean | undefined;
   files?: string[] | undefined;
   authorModel?: string | undefined;
   excludeAuthor?: boolean | undefined;
@@ -100,6 +112,7 @@ export interface AskOptions {
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
   repoConfig?: RepoConfig | undefined;
+  configOverrides?: string[] | undefined;
 }
 
 export interface AdjudicateOptions {
@@ -128,6 +141,7 @@ export interface CliEnvelope {
   blockedFiles?: string[] | undefined;
   authorExclusionMatched?: boolean | undefined;
   consistencyWarnings?: ConsistencyWarning[] | undefined;
+  configOverrides?: string[] | undefined;
   usage?: Record<string, unknown> | undefined;
   ledger?: unknown;
   adjudication?: unknown;
@@ -141,6 +155,12 @@ export async function handleReview(
   const cwd = deps.cwd ?? process.cwd();
   const writeOut = deps.stdout ?? ((m: string) => process.stdout.write(m));
   const writeErr = deps.stderr ?? ((m: string) => process.stderr.write(m));
+
+  if (options.configOverrides && options.configOverrides.length > 0 && !options.quiet) {
+    for (const override of options.configOverrides) {
+      writeErr(`[config] ${override}\n`);
+    }
+  }
 
   // 1. Mutually exclusive target validation
   const targetFlags = [
@@ -167,6 +187,19 @@ export async function handleReview(
       );
       return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Invalid --check target" };
     }
+    if (options.staged && !options.worktree) {
+      try {
+        execFileSync("git", ["diff", "--quiet"], { cwd, stdio: "ignore" });
+      } catch {
+        writeErr(
+          "Error: Cannot run --check on --staged with unstaged working-tree modifications without --worktree. Stash/commit unstaged changes or pass --worktree.\n",
+        );
+        return {
+          exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          output: "Dirty working tree for --staged --check",
+        };
+      }
+    }
   }
 
   // 3. Load diff
@@ -179,6 +212,7 @@ export async function handleReview(
       pr: options.pr,
       patchFile: options.patchFile,
       stdin: options.stdin,
+      includeLockfiles: options.includeLockfiles,
       maxDiffBytes: options.maxDiffBytes ?? options.repoConfig?.maxDiffBytes,
       allowSecretFiles: options.allowSecretFiles,
     });
@@ -216,6 +250,13 @@ export async function handleReview(
     changedFiles: diffRes.changedFiles,
     maxContextBytes: options.maxContextBytes ?? options.repoConfig?.maxContextBytes,
     allowSecretFiles: options.allowSecretFiles,
+    gitRev: options.staged
+      ? ""
+      : options.base
+        ? "HEAD"
+        : options.pr
+          ? diffRes.meta.head
+          : undefined,
   });
 
   const allBlocked = Array.from(
@@ -226,15 +267,28 @@ export async function handleReview(
   const presetName = options.preset ?? options.repoConfig?.preset ?? "code-review";
   let resolvedPreset: ResolvedPreset;
   try {
-    resolvedPreset = resolvePreset(presetName);
+    resolvedPreset = resolvePreset(presetName, { customOptions: options.option });
   } catch (err) {
     writeErr(`Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`);
     return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Preset error" };
   }
 
-  const { aiSchema } = loadAndNormalizeSchema(resolvedPreset.schema, {
-    strictCoverage: resolvedPreset.strictCoverage,
-  });
+  const effectiveStrictCoverage = options.strictCoverage ?? resolvedPreset.strictCoverage;
+  const customSchemaInput = options.schema ?? options.repoConfig?.schema;
+  let aiSchema;
+  try {
+    const schemaRes = loadAndNormalizeSchema(customSchemaInput ?? resolvedPreset.schema, {
+      strictFillRequired: options.strictFillRequired,
+      strictCoverage: effectiveStrictCoverage,
+    });
+    aiSchema = schemaRes.aiSchema;
+    for (const w of schemaRes.warnings) {
+      if (!options.quiet) writeErr(`[schema] ${w}\n`);
+    }
+  } catch (err) {
+    writeErr(`Error loading schema: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Schema error" };
+  }
 
   // 6. Model resolution
   const rawWitnessList =
@@ -250,9 +304,25 @@ export async function handleReview(
     return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Model error" };
   }
 
-  // Author exclusion setup
+  // Author exclusion setup & pre-dispatch check
   const authorModels = options.authorModel ? [normalizeAuthorModel(options.authorModel)] : [];
   const excludeAuthor = options.authorModel ? (options.excludeAuthor ?? true) : false;
+  if (excludeAuthor && authorModels.length > 0) {
+    const remaining = parsedRoutes.filter(
+      (r) => !authorModels.some((a) => matchesAuthorModel(r, a)),
+    );
+    if (remaining.length < 2) {
+      writeErr(
+        `Error: Author exclusion leaves fewer than 2 witnesses (${remaining.length} remaining). Add more models or disable author exclusion.\n`,
+      );
+      return {
+        exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        output: "Insufficient witnesses after author exclusion",
+      };
+    }
+  }
+
+  const maxOutputTokens = options.maxOutputTokens ?? options.repoConfig?.maxOutputTokens;
 
   let witnessModels: Record<string, LanguageModel> = {};
   if (!options.dryRun) {
@@ -274,6 +344,9 @@ export async function handleReview(
       diff: diffRes.meta,
       blockedFiles: allBlocked,
       preset: { id: resolvedPreset.id, version: resolvedPreset.version },
+      strictCoverage: effectiveStrictCoverage,
+      maxOutputTokens,
+      configOverrides: options.configOverrides,
     };
     const rendered = JSON.stringify(dryRunOutput, null, 2);
     writeOut(rendered + "\n");
@@ -289,13 +362,14 @@ export async function handleReview(
 
     let checkCwd = cwd;
     let worktreeSession: WorktreeSession | undefined;
-    if (options.worktree && (options.pr || options.patchFile || options.stdin)) {
+    if (options.worktree && (options.pr || options.patchFile || options.stdin || options.staged)) {
       try {
         worktreeSession = await createIsolatedWorktree({
           cwd,
           baseRef: options.base,
           pr: options.pr,
-          patchText: options.patchFile || options.stdin ? diffRes.diffText : undefined,
+          patchText:
+            options.patchFile || options.stdin || options.staged ? diffRes.rawPatchText : undefined,
         });
         checkCwd = worktreeSession.worktreePath;
       } catch (err) {
@@ -335,10 +409,22 @@ export async function handleReview(
 
   let ledger: Ledger<unknown, string>;
   try {
+    const witnessesPayload =
+      maxOutputTokens !== undefined
+        ? Object.fromEntries(
+            Object.entries(witnessModels).map(([k, model]) => [
+              k,
+              { model, settings: { maxOutputTokens } },
+            ]),
+          )
+        : witnessModels;
     const corroborateOpts: Parameters<typeof corroborateFn>[0] = {
-      witnesses: witnessModels,
+      witnesses: witnessesPayload as any,
       schema: aiSchema as any,
-      compare: resolvedPreset.compare as any,
+      compare: (customSchemaInput
+        ? (options.repoConfig?.compare ?? {})
+        : resolvedPreset.compare) as any,
+      strictCoverage: effectiveStrictCoverage,
       prompt,
       maxRetries: options.maxRetries ?? options.repoConfig?.maxRetries ?? 0,
       maxConcurrency: options.maxConcurrency ?? options.repoConfig?.maxConcurrency ?? 4,
@@ -359,7 +445,10 @@ export async function handleReview(
     ledger = await corroborateFn(corroborateOpts);
   } catch (err) {
     writeErr(`Corroborate execution failed: ${err instanceof Error ? err.message : String(err)}\n`);
-    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Corroborate failed" };
+    const exitCode = DissentArgumentError.isInstance(err)
+      ? EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR
+      : EXIT_CODES.ALL_PROVIDERS_FAILED;
+    return { exitCode, output: "Corroborate failed" };
   }
 
   // Author exclusion match check
@@ -378,14 +467,16 @@ export async function handleReview(
     }
   }
 
-  // Consistency checks across answered witnesses
+  // Consistency checks & verdict gate across answered witnesses
   const consistencyWarnings: ConsistencyWarning[] = [];
+  const answeredWitnessOutputs: Array<{ label: string; output: Record<string, unknown> }> = [];
   let unanimousContextInsufficient = false;
   let contextInsufficientCount = 0;
 
   for (const [label, wRecord] of Object.entries(ledger.witnesses)) {
     if (wRecord.status === "answered" && wRecord.output) {
       const wOutput = wRecord.output as Record<string, unknown>;
+      answeredWitnessOutputs.push({ label, output: wOutput });
       if (wOutput["contextSufficient"] === false) {
         contextInsufficientCount++;
       }
@@ -397,6 +488,8 @@ export async function handleReview(
   if (ledger.quorum.answered > 0 && contextInsufficientCount === ledger.quorum.answered) {
     unanimousContextInsufficient = true;
   }
+
+  const gateResult = evaluateVerdictGate(resolvedPreset.gate, answeredWitnessOutputs);
 
   // 10. Adjudicate if evidence or check is present
   const evidenceList: Evidence[] = [];
@@ -433,7 +526,8 @@ export async function handleReview(
     failOn: options.failOn ?? options.repoConfig?.failOn ?? "review-required",
     noEpistemicExit: options.noEpistemicExit,
     unanimousContextInsufficient,
-    truncatedDiff: diffRes.meta.truncated,
+    truncatedDiff: diffRes.meta.truncated && !options.allowTruncate,
+    verdictGateBlocked: gateResult.blocked,
   });
 
   const envelope: CliEnvelope = {
@@ -454,6 +548,7 @@ export async function handleReview(
     blockedFiles: allBlocked,
     authorExclusionMatched,
     consistencyWarnings,
+    configOverrides: options.configOverrides,
     usage: ledger.usage as Record<string, unknown>,
     ledger,
     adjudication: adjudicationResult,
@@ -461,11 +556,17 @@ export async function handleReview(
 
   let rendered = "";
   if (options.format === "json" || options.repoConfig?.format === "json") {
-    envelope.rendered = formatLedger(ledger);
+    envelope.rendered = formatLedger(
+      ledger,
+      adjudicationResult ? { adjudication: adjudicationResult } : undefined,
+    );
     rendered = JSON.stringify(envelope, null, 2);
     writeOut(rendered + "\n");
   } else {
-    rendered = formatLedger(ledger);
+    rendered = formatLedger(
+      ledger,
+      adjudicationResult ? { adjudication: adjudicationResult } : undefined,
+    );
     if (adjudicationResult) {
       rendered += `\n\n## Adjudication: ${adjudicationResult.verdict.toUpperCase()}\n`;
       rendered += `Verdict Reason: ${adjudicationResult.verdictReason}\n`;
@@ -479,6 +580,12 @@ export async function handleReview(
     writeOut(rendered + "\n");
   }
 
+  if (options.saveLedger) {
+    const savePath = path.resolve(cwd, options.saveLedger);
+    fs.mkdirSync(path.dirname(savePath), { recursive: true });
+    fs.writeFileSync(savePath, JSON.stringify(envelope, null, 2), "utf8");
+  }
+
   return { exitCode, envelope, output: rendered };
 }
 
@@ -489,6 +596,12 @@ export async function handleAsk(
   const cwd = deps.cwd ?? process.cwd();
   const writeOut = deps.stdout ?? ((m: string) => process.stdout.write(m));
   const writeErr = deps.stderr ?? ((m: string) => process.stderr.write(m));
+
+  if (options.configOverrides && options.configOverrides.length > 0 && !options.quiet) {
+    for (const override of options.configOverrides) {
+      writeErr(`[config] ${override}\n`);
+    }
+  }
 
   // 1. Resolve question input
   let questionText = options.question ?? "";
@@ -524,19 +637,33 @@ export async function handleAsk(
     allowSecretFiles: options.allowSecretFiles,
   });
 
-  // 4. Load preset
+  // 4. Load preset & schema
   const presetName = options.preset ?? options.repoConfig?.preset ?? "ask-general";
   let resolvedPreset: ResolvedPreset;
   try {
-    resolvedPreset = resolvePreset(presetName);
+    resolvedPreset = resolvePreset(presetName, { customOptions: options.option });
   } catch (err) {
     writeErr(`Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`);
     return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Preset error" };
   }
 
-  const { aiSchema } = loadAndNormalizeSchema(resolvedPreset.schema, {
-    strictCoverage: resolvedPreset.strictCoverage,
-  });
+  const effectiveStrictCoverage = options.strictCoverage ?? resolvedPreset.strictCoverage;
+  const customSchemaInput = options.schema ?? options.repoConfig?.schema;
+  const maxOutputTokens = options.maxOutputTokens ?? options.repoConfig?.maxOutputTokens;
+  let aiSchema;
+  try {
+    const schemaRes = loadAndNormalizeSchema(customSchemaInput ?? resolvedPreset.schema, {
+      strictFillRequired: options.strictFillRequired,
+      strictCoverage: effectiveStrictCoverage,
+    });
+    aiSchema = schemaRes.aiSchema;
+    for (const w of schemaRes.warnings) {
+      if (!options.quiet) writeErr(`[schema] ${w}\n`);
+    }
+  } catch (err) {
+    writeErr(`Error loading schema: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Schema error" };
+  }
 
   // 5. Models
   const rawWitnessList =
@@ -580,10 +707,22 @@ export async function handleAsk(
 
   let ledger: Ledger<unknown, string>;
   try {
+    const witnessesPayload =
+      maxOutputTokens !== undefined
+        ? Object.fromEntries(
+            Object.entries(witnessModels).map(([k, model]) => [
+              k,
+              { model, settings: { maxOutputTokens } },
+            ]),
+          )
+        : witnessModels;
     const corroborateOpts: Parameters<typeof corroborateFn>[0] = {
-      witnesses: witnessModels,
+      witnesses: witnessesPayload as any,
       schema: aiSchema as any,
-      compare: resolvedPreset.compare as any,
+      compare: (customSchemaInput
+        ? (options.repoConfig?.compare ?? {})
+        : resolvedPreset.compare) as any,
+      strictCoverage: effectiveStrictCoverage,
       prompt,
       maxRetries: options.maxRetries ?? options.repoConfig?.maxRetries ?? 0,
       maxConcurrency: options.maxConcurrency ?? options.repoConfig?.maxConcurrency ?? 4,
@@ -601,7 +740,10 @@ export async function handleAsk(
     ledger = await corroborateFn(corroborateOpts);
   } catch (err) {
     writeErr(`Corroborate execution failed: ${err instanceof Error ? err.message : String(err)}\n`);
-    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Corroborate failed" };
+    const exitCode = DissentArgumentError.isInstance(err)
+      ? EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR
+      : EXIT_CODES.ALL_PROVIDERS_FAILED;
+    return { exitCode, output: "Corroborate failed" };
   }
 
   // Non-gating exit code computation: exit 0 as long as answered >= 1; exit 3 if answered == 0
@@ -679,11 +821,19 @@ export async function handleAdjudicate(
     };
   }
 
-  // 3. Parse ledger file
+  // 3. Parse ledger file (supports raw Ledger or CliEnvelope wrapper)
   let ledger: Ledger<unknown, string>;
+  let envelopeDiffSha = "";
   try {
     const raw = fs.readFileSync(fullLedgerPath, "utf8");
-    ledger = JSON.parse(raw) as Ledger<unknown, string>;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed["protocol"] === "dissent-cli/1" && parsed["ledger"]) {
+      ledger = parsed["ledger"] as Ledger<unknown, string>;
+      const diffMeta = parsed["diff"] as { sha256?: string } | undefined;
+      envelopeDiffSha = diffMeta?.sha256 ?? "";
+    } else {
+      ledger = parsed as unknown as Ledger<unknown, string>;
+    }
   } catch (err) {
     writeErr(`Error parsing ledger file: ${err instanceof Error ? err.message : String(err)}\n`);
     return {
@@ -733,9 +883,22 @@ export async function handleAdjudicate(
         `[check] Outcome: ${checkResult.outcome} (exit ${checkResult.exitCode}, ${checkResult.durationMs}ms)\n`,
       );
     }
-    const diffSha = ((ledger as any).diff?.sha256 ?? "") as string;
+    const diffSha = ((ledger as any).diff?.sha256 ?? envelopeDiffSha ?? "") as string;
     const checkEv = createCheckEvidence(checkResult, diffSha);
     evidenceList.push(checkEv);
+  }
+
+  if (options.requireOfflineReceipt) {
+    const missingReceipt = evidenceList.some((ev) => !(ev as { receipt?: unknown }).receipt);
+    if (missingReceipt) {
+      writeErr(
+        "Error: --require-offline-receipt requires every evidence item to include a valid receipt.\n",
+      );
+      return {
+        exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        output: "Missing offline receipt",
+      };
+    }
   }
 
   if (evidenceList.length === 0) {

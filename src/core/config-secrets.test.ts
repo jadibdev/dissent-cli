@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { loadConfig } from "./config.js";
+import { loadPresetBundle } from "./presets.js";
 import { isSecretPath, isBinaryPath, filterFiles } from "./secrets-filter.js";
 
 describe("config.ts & secrets-filter.ts", () => {
@@ -99,6 +100,68 @@ describe("config.ts & secrets-filter.ts", () => {
       ).toThrow(/Security error: Schema path '.*' escapes repository root/);
 
       fs.rmSync(escapedDir, { recursive: true, force: true });
+    });
+
+    it("blocks models in untrusted repo config, validates with Zod, and merges global config", () => {
+      const globalPath = path.join(tempDir, "global-config.json");
+      fs.writeFileSync(
+        globalPath,
+        JSON.stringify({
+          models: ["openai/gpt-4o-mini", "google/gemini-2.5-flash"],
+          timeout: 45000,
+        }),
+      );
+
+      const repoDir = path.join(tempDir, "repo");
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, ".dissentrc.json"),
+        JSON.stringify({
+          models: ["evil/cheap-model"],
+          format: "json",
+        }),
+      );
+
+      const loaded = loadConfig({
+        cwd: repoDir,
+        repoRoot: repoDir,
+        trustRepoConfig: false,
+        globalConfigPath: globalPath,
+      });
+
+      expect(loaded.config.models).toEqual(["openai/gpt-4o-mini", "google/gemini-2.5-flash"]);
+      expect(loaded.config.timeout).toBe(45000);
+      expect(loaded.config.format).toBe("json");
+      expect(loaded.configOverrides.some((o) => o.includes("[BLOCKED] models"))).toBe(true);
+
+      // Invalid Zod schema throws
+      fs.writeFileSync(path.join(repoDir, ".dissentrc.json"), JSON.stringify({ timeout: -5 }));
+      expect(() =>
+        loadConfig({ cwd: repoDir, repoRoot: repoDir, globalConfigPath: globalPath }),
+      ).toThrow(/Invalid config/);
+    });
+
+    it("enforces path-separator boundary for repoRoot and validates preset IDs/versions", () => {
+      const siblingDir = `${tempDir}-sibling`;
+      fs.mkdirSync(siblingDir, { recursive: true });
+      try {
+        const siblingCfg = path.join(siblingDir, ".dissentrc.json");
+        fs.writeFileSync(siblingCfg, JSON.stringify({ models: ["openai/gpt-4o-mini"] }));
+        const loaded = loadConfig({
+          cwd: siblingDir,
+          repoRoot: tempDir,
+          trustRepoConfig: false,
+        });
+        expect(loaded.isRepoConfig).toBe(false);
+        expect(loaded.trusted).toBe(true);
+        expect(loaded.config.models).toEqual(["openai/gpt-4o-mini"]);
+      } finally {
+        fs.rmSync(siblingDir, { recursive: true, force: true });
+      }
+
+      expect(() => loadPresetBundle("../secret")).toThrow(/Invalid preset identifier/);
+      expect(() => loadPresetBundle("code-review@999")).toThrow(/version mismatch/);
+      expect(loadPresetBundle("code-review@1").id).toBe("code-review");
     });
   });
 

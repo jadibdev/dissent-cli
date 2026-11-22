@@ -93,6 +93,19 @@ export function normalizeStrictSchema(
               if (typeof pObj["type"] === "string" && pObj["type"] !== "null") {
                 pObj["type"] = [pObj["type"], "null"];
               }
+              if (Array.isArray(pObj["enum"]) && !pObj["enum"].includes(null)) {
+                pObj["enum"] = [...pObj["enum"], null];
+              }
+              for (const unionKey of ["anyOf", "oneOf"] as const) {
+                if (Array.isArray(pObj[unionKey])) {
+                  const hasNull = (pObj[unionKey] as Array<Record<string, unknown>>).some(
+                    (u) => u && u["type"] === "null",
+                  );
+                  if (!hasNull) {
+                    pObj[unionKey] = [...(pObj[unionKey] as unknown[]), { type: "null" }];
+                  }
+                }
+              }
               props[missingKey] = pObj;
             }
           }
@@ -111,11 +124,75 @@ export function normalizeStrictSchema(
     }
   }
 
-  // If array items
+  // If array items / prefixItems
   if (obj["items"]) {
     const res = normalizeStrictSchema(obj["items"], strictFillRequired, `${pathContext}.items`);
     warnings.push(...res.warnings);
     obj["items"] = res.normalized;
+  }
+  if (Array.isArray(obj["prefixItems"])) {
+    const res = normalizeStrictSchema(
+      obj["prefixItems"],
+      strictFillRequired,
+      `${pathContext}.prefixItems`,
+    );
+    warnings.push(...res.warnings);
+    obj["prefixItems"] = res.normalized;
+  }
+
+  // Subschema combinators & definitions ($defs, definitions, anyOf, oneOf, allOf, not, if/then/else)
+  for (const defsKey of ["$defs", "definitions"] as const) {
+    if (obj[defsKey] && typeof obj[defsKey] === "object" && !Array.isArray(obj[defsKey])) {
+      const defs = { ...(obj[defsKey] as Record<string, unknown>) };
+      for (const [k, defNode] of Object.entries(defs)) {
+        const res = normalizeStrictSchema(
+          defNode,
+          strictFillRequired,
+          `${pathContext}.${defsKey}.${k}`,
+        );
+        warnings.push(...res.warnings);
+        defs[k] = res.normalized;
+      }
+      obj[defsKey] = defs;
+    }
+  }
+
+  for (const combKey of ["anyOf", "oneOf", "allOf"] as const) {
+    if (Array.isArray(obj[combKey])) {
+      const res = normalizeStrictSchema(
+        obj[combKey],
+        strictFillRequired,
+        `${pathContext}.${combKey}`,
+      );
+      warnings.push(...res.warnings);
+      obj[combKey] = res.normalized;
+    }
+  }
+
+  for (const singleKey of ["not", "if", "then", "else"] as const) {
+    if (obj[singleKey] && typeof obj[singleKey] === "object") {
+      const res = normalizeStrictSchema(
+        obj[singleKey],
+        strictFillRequired,
+        `${pathContext}.${singleKey}`,
+      );
+      warnings.push(...res.warnings);
+      obj[singleKey] = res.normalized;
+    }
+  }
+
+  if (
+    obj["additionalProperties"] &&
+    typeof obj["additionalProperties"] === "object" &&
+    !Array.isArray(obj["additionalProperties"])
+  ) {
+    const res = normalizeStrictSchema(
+      obj["additionalProperties"],
+      strictFillRequired,
+      `${pathContext}.additionalProperties`,
+    );
+    warnings.push(...res.warnings);
+    obj["additionalProperties"] = res.normalized;
   }
 
   return { normalized: obj, warnings };

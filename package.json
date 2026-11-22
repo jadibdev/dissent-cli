@@ -25,6 +25,12 @@
   "type": "module",
   "main": "./dist/cli-app.js",
   "types": "./dist/cli-app.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/cli-app.d.ts",
+      "import": "./dist/cli-app.js"
+    }
+  },
   "bin": {
     "dissent-cli": "./dist/cli.js"
   },
@@ -57,7 +63,7 @@
     "ai": "^7.0.168",
     "ajv": "^8.17.1",
     "commander": "^13.1.0",
-    "dissent": "file:../dissent",
+    "dissent": "^0.1.0",
     "zod": "^4.1.8"
   },
   "devDependencies": {

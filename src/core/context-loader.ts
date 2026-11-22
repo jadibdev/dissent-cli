@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { isSecretPath, isBinaryPath, isBinaryContent, filterFiles } from "./secrets-filter.js";
 
 export const LOCKFILE_NAMES = new Set([
@@ -17,8 +17,57 @@ export const LOCKFILE_NAMES = new Set([
   "bun.lock",
 ]);
 
+const MAX_GIT_BUFFER = 50 * 1024 * 1024; // 50 MB
+const MAX_UNTRACKED_FILE_BYTES = 1024 * 1024; // 1 MB per untracked file
+
+function isUnbornHeadError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? `${err.message} ${String((err as { stderr?: unknown }).stderr ?? "")}`
+      : String(err);
+  return (
+    /unknown revision/i.test(msg) ||
+    /bad revision 'HEAD'/i.test(msg) ||
+    /ambiguous argument 'HEAD'/i.test(msg) ||
+    /needed a single revision/i.test(msg)
+  );
+}
+
+export function resolveGitRoot(cwd: string): string {
+  try {
+    return execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: MAX_GIT_BUFFER,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    return cwd;
+  }
+}
+
+function resolveSafeRepoFile(rootDir: string, relPath: string): string | null {
+  try {
+    const rootReal = fs.realpathSync(rootDir);
+    const candidate = path.resolve(rootDir, relPath);
+    const lstat = fs.lstatSync(candidate);
+    if (lstat.isSymbolicLink() || lstat.isDirectory()) {
+      return null;
+    }
+    const candidateReal = fs.realpathSync(candidate);
+    const rel = path.relative(rootReal, candidateReal);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return null;
+    }
+    return candidateReal;
+  } catch {
+    return null;
+  }
+}
+
 export interface DiffMetadata {
   sha256: string;
+  sourceSha256?: string | undefined;
   base?: string | undefined;
   head?: string | undefined;
   target: "working-tree" | "staged" | "base" | "pr" | "patch-file" | "stdin";
@@ -31,6 +80,7 @@ export interface DiffMetadata {
 
 export interface LoadedDiffResult {
   diffText: string;
+  rawPatchText: string;
   meta: DiffMetadata;
   changedFiles: string[];
 }
@@ -94,61 +144,74 @@ export function filterSecretsFromDiff(
 export function getUntrackedFilesDiff(
   repoRoot: string,
   allowSecretFiles: string[] = [],
+  maxUntrackedTotalBytes = 5 * 1024 * 1024,
 ): {
   diffText: string;
   untrackedFiles: string[];
   blockedFiles: string[];
 } {
-  let statusOut: string;
+  let lsOut: Buffer;
   try {
-    statusOut = execSync("git status --porcelain", {
+    lsOut = execFileSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
       cwd: repoRoot,
+      maxBuffer: MAX_GIT_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
-    }).toString("utf8");
+    });
   } catch {
     return { diffText: "", untrackedFiles: [], blockedFiles: [] };
   }
 
-  const lines = statusOut.split(/\r?\n/);
+  const filePaths = lsOut
+    .toString("utf8")
+    .split("\0")
+    .map((p) => p.trim())
+    .filter(Boolean);
   const untrackedFiles: string[] = [];
   const blockedFiles: string[] = [];
   let diffText = "";
+  let totalBytes = 0;
 
-  for (const line of lines) {
-    if (line.startsWith("?? ")) {
-      const filePath = line.slice(3).trim().replace(/^"|"$/g, "");
-      const fullPath = path.resolve(repoRoot, filePath);
-      if (!fs.existsSync(fullPath)) continue;
+  for (const filePath of filePaths) {
+    const safePath = resolveSafeRepoFile(repoRoot, filePath);
+    if (!safePath) continue;
 
-      const isAllowed = allowSecretFiles.some((g) => filePath === g || filePath.endsWith(g));
-      if (!isAllowed && (isSecretPath(filePath) || isBinaryPath(filePath))) {
+    const isAllowed = allowSecretFiles.some((g) => filePath === g || filePath.endsWith(g));
+    if (!isAllowed && (isSecretPath(filePath) || isBinaryPath(filePath))) {
+      blockedFiles.push(filePath);
+      continue;
+    }
+
+    try {
+      const stat = fs.lstatSync(safePath);
+      if (stat.isDirectory() || stat.isSymbolicLink()) continue;
+      if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
         blockedFiles.push(filePath);
         continue;
       }
-
-      try {
-        const stat = fs.statSync(fullPath);
-        if (stat.isDirectory()) continue;
-        const buf = fs.readFileSync(fullPath);
-        if (isBinaryContent(buf)) {
-          blockedFiles.push(filePath);
-          continue;
-        }
-        const text = buf.toString("utf8");
-        const textLines = text.split(/\r?\n/);
-
-        untrackedFiles.push(filePath);
-        diffText += `diff --git a/${filePath} b/${filePath}\n`;
-        diffText += `new file mode 100644\n`;
-        diffText += `--- /dev/null\n`;
-        diffText += `+++ b/${filePath}\n`;
-        diffText += `@@ -0,0 +1,${textLines.length} @@\n`;
-        for (const l of textLines) {
-          diffText += `+${l}\n`;
-        }
-      } catch {
-        // Skip unreadable files
+      if (totalBytes + stat.size > maxUntrackedTotalBytes) {
+        break;
       }
+
+      const buf = fs.readFileSync(safePath);
+      if (isBinaryContent(buf)) {
+        blockedFiles.push(filePath);
+        continue;
+      }
+      const text = buf.toString("utf8");
+      const textLines = text.split(/\r?\n/);
+
+      untrackedFiles.push(filePath);
+      totalBytes += buf.length;
+      diffText += `diff --git a/${filePath} b/${filePath}\n`;
+      diffText += `new file mode 100644\n`;
+      diffText += `--- /dev/null\n`;
+      diffText += `+++ b/${filePath}\n`;
+      diffText += `@@ -0,0 +1,${textLines.length} @@\n`;
+      for (const l of textLines) {
+        diffText += `+${l}\n`;
+      }
+    } catch {
+      // Skip unreadable files
     }
   }
 
@@ -180,13 +243,28 @@ export interface LoadDiffOptions {
 
 export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   const cwd = options.cwd ?? process.cwd();
+  const gitRoot = resolveGitRoot(cwd);
   const maxDiffBytes = options.maxDiffBytes ?? 120_000;
   const allowSecretFiles = options.allowSecretFiles ?? [];
 
   let rawDiff = "";
   let target: DiffMetadata["target"] = "working-tree";
   let untrackedIncluded = false;
-  const baseSha: string | undefined = options.base;
+  let baseSha: string | undefined = options.base;
+  let headSha: string | undefined;
+
+  const tryRevParse = (ref: string): string | undefined => {
+    try {
+      return execFileSync("git", ["rev-parse", "--verify", "--end-of-options", ref], {
+        cwd: gitRoot,
+        encoding: "utf8",
+        maxBuffer: MAX_GIT_BUFFER,
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    } catch {
+      return undefined;
+    }
+  };
 
   if (options.stdin) {
     target = "stdin";
@@ -196,38 +274,93 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     rawDiff = fs.readFileSync(path.resolve(cwd, options.patchFile), "utf8");
   } else if (options.pr) {
     target = "pr";
-    rawDiff = execSync(`gh pr diff ${options.pr}`, {
-      cwd,
+    if (!/^\d+$/.test(options.pr)) {
+      throw new Error(`Invalid PR number '${options.pr}': must be a positive integer.`);
+    }
+    rawDiff = execFileSync("gh", ["pr", "diff", options.pr], {
+      cwd: gitRoot,
+      maxBuffer: MAX_GIT_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
     }).toString("utf8");
+    try {
+      const prViewRaw = execFileSync(
+        "gh",
+        ["pr", "view", options.pr, "--json", "headRefOid,baseRefOid"],
+        {
+          cwd: gitRoot,
+          encoding: "utf8",
+          maxBuffer: MAX_GIT_BUFFER,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const prView = JSON.parse(prViewRaw) as { headRefOid?: string; baseRefOid?: string };
+      headSha = prView.headRefOid;
+      baseSha = prView.baseRefOid;
+    } catch {
+      // Optional metadata enrichment
+    }
   } else if (options.base) {
     target = "base";
-    rawDiff = execSync(`git diff ${options.base}...HEAD`, {
-      cwd,
+    if (options.base.startsWith("-") || !options.base.trim()) {
+      throw new Error(
+        `Invalid base ref '${options.base}': ref must not be empty or start with '-'.`,
+      );
+    }
+    try {
+      execFileSync(
+        "git",
+        ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`],
+        {
+          cwd: gitRoot,
+          maxBuffer: MAX_GIT_BUFFER,
+          stdio: "ignore",
+        },
+      );
+    } catch {
+      throw new Error(`Invalid or unknown base ref '${options.base}'.`);
+    }
+    rawDiff = execFileSync("git", ["diff", `${options.base}...HEAD`], {
+      cwd: gitRoot,
+      maxBuffer: MAX_GIT_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
     }).toString("utf8");
+    baseSha = tryRevParse(`${options.base}^{commit}`) ?? options.base;
+    headSha = tryRevParse("HEAD");
   } else if (options.staged) {
     target = "staged";
-    rawDiff = execSync("git diff --cached", { cwd, stdio: ["ignore", "pipe", "pipe"] }).toString(
-      "utf8",
-    );
+    rawDiff = execFileSync("git", ["diff", "--cached"], {
+      cwd: gitRoot,
+      maxBuffer: MAX_GIT_BUFFER,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).toString("utf8");
+    headSha = tryRevParse("HEAD");
+    baseSha = headSha;
   } else {
     target = "working-tree";
     try {
-      rawDiff = execSync("git diff HEAD", { cwd, stdio: ["ignore", "pipe", "pipe"] }).toString(
-        "utf8",
-      );
-    } catch {
+      rawDiff = execFileSync("git", ["diff", "HEAD"], {
+        cwd: gitRoot,
+        maxBuffer: MAX_GIT_BUFFER,
+        stdio: ["ignore", "pipe", "pipe"],
+      }).toString("utf8");
+      headSha = tryRevParse("HEAD");
+      baseSha = headSha;
+    } catch (err) {
+      if (!isUnbornHeadError(err)) {
+        throw err;
+      }
       // Empty repo or unborn branch without commits
       rawDiff = "";
     }
     // Append untracked files
-    const untracked = getUntrackedFilesDiff(cwd, allowSecretFiles);
+    const untracked = getUntrackedFilesDiff(gitRoot, allowSecretFiles, maxDiffBytes);
     if (untracked.diffText) {
       rawDiff += `\n${untracked.diffText}`;
       untrackedIncluded = true;
     }
   }
+
+  const sourceSha256 = crypto.createHash("sha256").update(rawDiff).digest("hex");
 
   // 1. Filter secrets
   const { filtered: noSecretsDiff, blockedFiles } = filterSecretsFromDiff(
@@ -260,10 +393,12 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
 
   return {
     diffText: finalText,
+    rawPatchText: rawDiff,
     meta: {
       sha256,
+      sourceSha256,
       base: baseSha,
-      head: undefined,
+      head: headSha,
       target,
       reviewedBytes,
       truncated,
@@ -282,10 +417,12 @@ export interface LoadContextOptions {
   changedFiles?: string[] | undefined;
   maxContextBytes?: number | undefined;
   allowSecretFiles?: string[] | undefined;
+  gitRev?: string | undefined;
 }
 
 export function loadContext(options: LoadContextOptions = {}): LoadedContextResult {
   const cwd = options.cwd ?? process.cwd();
+  const gitRoot = resolveGitRoot(cwd);
   const mode = options.contextMode ?? "changed-files";
   const maxBytes = options.maxContextBytes ?? 120_000;
   const allowSecrets = options.allowSecretFiles ?? [];
@@ -319,14 +456,27 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
   const textBlocks: string[] = [];
 
   for (const relPath of allowed) {
-    const fullPath = path.resolve(cwd, relPath);
-    if (!fs.existsSync(fullPath)) continue;
-
     try {
-      const stat = fs.statSync(fullPath);
-      if (stat.isDirectory()) continue;
+      let buf: Buffer | undefined;
 
-      const buf = fs.readFileSync(fullPath);
+      if (options.gitRev !== undefined) {
+        try {
+          buf = execFileSync("git", ["show", `${options.gitRev}:${relPath}`], {
+            cwd: gitRoot,
+            maxBuffer: MAX_GIT_BUFFER,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        } catch {
+          // Fall through to safe working-tree read if revision object isn't present locally
+        }
+      }
+
+      if (!buf) {
+        const safePath = resolveSafeRepoFile(gitRoot, relPath);
+        if (!safePath) continue;
+        buf = fs.readFileSync(safePath);
+      }
+
       if (isBinaryContent(buf)) {
         blocked.push(relPath);
         continue;

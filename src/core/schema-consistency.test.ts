@@ -157,4 +157,63 @@ describe("schema-loader.ts, presets.ts & consistency.ts", () => {
       expect(warnings.length).toBe(0);
     });
   });
+
+  describe("subschema walker & enum nullable (M5/M6)", () => {
+    it("walks $defs and anyOf/oneOf to enforce additionalProperties: false and reject remote $ref", () => {
+      const schema = {
+        type: "object",
+        required: ["item"],
+        properties: {
+          item: {
+            anyOf: [
+              {
+                type: "object",
+                required: ["a"],
+                properties: { a: { type: "string" } },
+              },
+              { $ref: "#/$defs/Other" },
+            ],
+          },
+        },
+        $defs: {
+          Other: {
+            type: "object",
+            required: ["b"],
+            properties: { b: { type: "number" } },
+          },
+        },
+      };
+
+      const res = loadAndNormalizeSchema(schema);
+      const anyOf = (res.normalizedSchema["properties"] as any).item.anyOf;
+      expect(anyOf[0].additionalProperties).toBe(false);
+      expect((res.normalizedSchema["$defs"] as any).Other.additionalProperties).toBe(false);
+
+      expect(() =>
+        loadAndNormalizeSchema({
+          type: "object",
+          required: ["x"],
+          properties: { x: { type: "string" } },
+          $defs: { Evil: { $ref: "https://evil.example/schema.json" } },
+        }),
+      ).toThrow(/Remote schema references/);
+    });
+
+    it("appends null to enum when strictFillRequired fills optional enum property", () => {
+      const schema = {
+        type: "object",
+        required: ["ok"],
+        properties: {
+          ok: { type: "boolean" },
+          level: { type: "string", enum: ["low", "high"] },
+        },
+      };
+
+      const res = loadAndNormalizeSchema(schema, { strictFillRequired: true });
+      const levelProp = (res.normalizedSchema["properties"] as any).level;
+      expect(levelProp.type).toEqual(["string", "null"]);
+      expect(levelProp.enum).toEqual(["low", "high", null]);
+      expect(res.normalizedSchema["required"] as string[]).toContain("level");
+    });
+  });
 });

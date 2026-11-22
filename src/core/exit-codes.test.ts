@@ -55,6 +55,18 @@ describe("exit-codes.ts", () => {
     expect(res.exitCode).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
   });
 
+  it("returns exit 4 on rejected adjudication even when answeredCount is 1 and noEpistemicExit is true", () => {
+    const res = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 1,
+      totalWitnesses: 3,
+      adjudicationVerdict: "rejected",
+      noEpistemicExit: true,
+    });
+    expect(res.status).toBe("rejected");
+    expect(res.exitCode).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
+  });
+
   it("returns exit 2 on uncertain adjudication verdict, suppressed by noEpistemicExit", () => {
     const res = computeStatusAndExitCode({
       gating: true,
@@ -119,5 +131,28 @@ describe("exit-codes.ts", () => {
     });
     expect(res.status).toBe("review-required");
     expect(res.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+  });
+
+  it("blocks with exit 2 and status 'blocked' when verdictGateBlocked is true", () => {
+    const res = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 3,
+      totalWitnesses: 3,
+      advisory: "clear",
+      verdictGateBlocked: true,
+    });
+    expect(res.status).toBe("blocked");
+    expect(res.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+
+    const suppressed = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 3,
+      totalWitnesses: 3,
+      advisory: "clear",
+      verdictGateBlocked: true,
+      noEpistemicExit: true,
+    });
+    expect(suppressed.status).toBe("blocked");
+    expect(suppressed.exitCode).toBe(EXIT_CODES.CLEAN);
   });
 });

@@ -43,6 +43,38 @@ Precedence: `1` (argument/config/safety/budget error) -> `130`/`143` (`SIGINT`/`
 | `130` | `interrupted` | Interrupted by `SIGINT` (with partial settled ledger flushed when available). |
 | `143` | `interrupted` | Interrupted by `SIGTERM` (with partial settled ledger flushed when available). |
 
+## Error Codes (`error.code`)
+
+Under `--format json` (and `CliEnvelope.error.code` in `handleReview` / `handleAdjudicate`), errors emit one of the following machine-readable `CliErrorCode` values:
+
+| Code | Meaning |
+|---|---|
+| `invalid-argument` | Invalid CLI flag value, missing or unreadable input file, unsafe path escape, or invalid check options. |
+| `mutually-exclusive-target` | Multiple diff target flags (`--staged`, `--base`, `--pr`, patch file, `--stdin`) specified together. |
+| `check-target-unsafe` | `--check` requested against an external diff (PR/patch/stdin) or dirty working tree without `--worktree`. |
+| `diff-load-error` | Failed to load or parse the target git diff, patch file, or stdin patch. |
+| `empty-diff` | Target diff contains zero reviewable changes after secret and lockfile filtering. |
+| `preset-error` | Preset resolution, bundle validation, `--option` application, or envelope `schemaHash` verification failed. |
+| `schema-invalid` | Custom JSON Schema failed loading, normalization, or coverage preflight setup. |
+| `strict-coverage` | Schema contains fields unsupported by Dissent comparison while `--strict-coverage` is enabled. |
+| `model-resolution-error` | Witness route strings or `DISSENT_MODELS` configuration could not be resolved. |
+| `missing-api-key` | Required gateway or provider API key environment variable is missing for a configured route. |
+| `model-init-error` | Failed to instantiate one or more configured witness language models. |
+| `quorum-precheck` | Author exclusion leaves fewer than the minimum 2 required witness models. |
+| `author-match` | `--author-model` did not match any requested witness route under `--strict-author-match`. |
+| `budget` | Estimated input tokens or worst-case cost exceeded `--max-input-tokens` or `--max-cost` (or pricing is unknown under `--max-cost`). |
+| `secret-blocked` | Diff or explicit `-f` context file targets a path on the secret deny list without `--allow-secret-files`. |
+| `secret-content` | Credential or private key pattern detected in reviewed diff, context, prompt, or `--cmd` output without `--allow-secret-content`. |
+| `evidence-invalid` | Evidence JSON failed loading, pointer binding against the ledger plan, or `--require-offline-receipt` check. |
+| `ledger-not-found` | Input ledger or envelope JSON file was not found at the resolved path. |
+| `ledger-invalid` | Input ledger file is malformed JSON or missing required `plan`, `witnesses`, or `quorum` fields. |
+| `worktree-error` | Failed to create or check out an isolated temporary git worktree for `--check`. |
+| `corroborate-failed` | Unexpected runtime failure returned by `corroborate()` during witness dispatch. |
+| `adjudicate-failed` | Underlying `adjudicate()` reconciliation call failed. |
+| `skill-error` | Reserved error code for `skill` command installation or bundle failures. |
+| `init-error` | Reserved error code for `init` configuration creation failures. |
+| `unexpected-error` | Unhandled exception caught at the CLI entrypoint boundary. |
+
 ## Trust & Secrets Model
 
 - **Untrusted repository configs:** Global config (`~/.config/dissent/config.json`) is trusted. A repository-local `.dissentrc.json` (contained via `git rev-parse --show-toplevel`) is **untrusted by default**: sensitive keys (`models`, `compare`, `schema`, `preset`, `ignorePatterns`) are ignored/logged under `configOverrides`, `failOn` can only tighten monotonically (never weaken from `clear`/`warnings`), and numeric caps (`maxDiffBytes`, `maxContextBytes`, `timeout`, `maxRetries`, `maxConcurrency`, `maxOutputTokens`) can only tighten below global ceilings unless `--trust-repo-config` is explicitly passed.

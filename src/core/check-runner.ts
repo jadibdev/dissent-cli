@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execSync } from "node:child_process";
-import { truncateUtf8Buffer } from "./context-loader.js";
+import { truncateUtf8Buffer, resolveRealPathWithFallback } from "./context-loader.js";
 
 const MAX_CHECK_OUTPUT_BYTES = 4096; // 4 KB combined stdout + stderr
 
@@ -141,7 +141,7 @@ export function resolveContainedCheckCwd(
   checkCwdOption?: string | undefined,
   worktreePath?: string | undefined,
 ): string {
-  const realRoot = fs.existsSync(gitRoot) ? fs.realpathSync(gitRoot) : path.resolve(gitRoot);
+  const realRoot = resolveRealPathWithFallback(gitRoot);
   if (!checkCwdOption) {
     return worktreePath ?? realRoot;
   }
@@ -151,7 +151,7 @@ export function resolveContainedCheckCwd(
   if (!fs.existsSync(candidate)) {
     throw new Error(`--check-cwd path does not exist: '${candidate}'.`);
   }
-  const realCandidate = fs.realpathSync(candidate);
+  const realCandidate = fs.realpathSync.native(candidate);
   const rel = path.relative(realRoot, realCandidate);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     throw new Error(

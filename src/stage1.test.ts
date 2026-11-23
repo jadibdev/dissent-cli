@@ -167,7 +167,9 @@ describe("Stage 1 regressions: trust boundaries, secrets, DI seam, UTF-8 & promp
       trustRepoConfig: true,
     });
     expect(path.isAbsolute(String(trusted.config.schema))).toBe(true);
-    expect(fs.realpathSync(String(trusted.config.schema))).toBe(fs.realpathSync(customSchema));
+    expect(fs.realpathSync.native(String(trusted.config.schema))).toBe(
+      fs.realpathSync.native(customSchema),
+    );
 
     // Trusted ignorePatterns strips matching diff & context files into omittedFiles
     fs.mkdirSync(path.join(repoDir, "ignored"), { recursive: true });

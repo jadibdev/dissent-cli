@@ -175,7 +175,7 @@ export function loadConfig(options: {
   }
 
   const rawConfig = parseAndValidateConfigFile(configPath);
-  const realRepoRoot = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : path.resolve(repoRoot);
+  const realRepoRoot = resolveRealPathWithFallback(repoRoot);
   const isRepoConfig = isPathInsideRoot(realRepoRoot, configPath);
   const trusted = !isRepoConfig || Boolean(options.trustRepoConfig);
 
@@ -236,7 +236,8 @@ export function loadConfig(options: {
             `Schema path '${val}' configured in '${configPath}' not found at '${resolvedSchemaPath}'.`,
           );
         }
-        (sanitized as Record<string, unknown>)["schema"] = fs.realpathSync(resolvedSchemaPath);
+        (sanitized as Record<string, unknown>)["schema"] =
+          fs.realpathSync.native(resolvedSchemaPath);
         continue;
       }
     }

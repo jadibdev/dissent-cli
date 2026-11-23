@@ -78,12 +78,12 @@ export function validatePathInWorkspaces(targetPath: string, workspaces: string[
   if (!fs.existsSync(resolved)) {
     throw new Error(`Path does not exist: '${targetPath}'`);
   }
-  const real = fs.realpathSync(resolved);
+  const real = fs.realpathSync.native(resolved);
   const realCmp = normalizeCmpPath(real);
   const isContained = workspaces.some((ws) => {
     let wsReal = path.resolve(ws);
     try {
-      wsReal = fs.realpathSync(wsReal);
+      wsReal = fs.realpathSync.native(wsReal);
     } catch {
       // Keep resolved path when workspace root hasn't been created yet.
     }
@@ -186,7 +186,7 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
     options.workspaces && options.workspaces.length > 0 ? options.workspaces : [process.cwd()];
   const workspaces = rawWorkspaces.map((w) => {
     try {
-      return fs.realpathSync(path.resolve(w));
+      return fs.realpathSync.native(path.resolve(w));
     } catch {
       return path.resolve(w);
     }

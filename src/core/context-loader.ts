@@ -71,13 +71,13 @@ export function resolveGitRoot(cwd: string): string {
 
 function resolveSafeRepoFile(rootDir: string, relPath: string): string | null {
   try {
-    const rootReal = fs.realpathSync(rootDir);
+    const rootReal = fs.realpathSync.native(rootDir);
     const candidate = path.resolve(rootDir, relPath);
     const lstat = fs.lstatSync(candidate);
     if (lstat.isSymbolicLink() || lstat.isDirectory()) {
       return null;
     }
-    const candidateReal = fs.realpathSync(candidate);
+    const candidateReal = fs.realpathSync.native(candidate);
     const rel = path.relative(rootReal, candidateReal);
     if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
       return null;
@@ -91,7 +91,7 @@ function resolveSafeRepoFile(rootDir: string, relPath: string): string | null {
 export function resolveRealPathWithFallback(targetPath: string): string {
   const abs = path.resolve(targetPath);
   if (fs.existsSync(abs)) {
-    return fs.realpathSync(abs);
+    return fs.realpathSync.native(abs);
   }
   const missingParts: string[] = [];
   let current = abs;
@@ -103,7 +103,7 @@ export function resolveRealPathWithFallback(targetPath: string): string {
     missingParts.unshift(path.basename(current));
     current = parent;
   }
-  return path.join(fs.realpathSync(current), ...missingParts);
+  return path.join(fs.realpathSync.native(current), ...missingParts);
 }
 
 function toRepoRelativePosix(rootDir: string, cwd: string, rawPath: string): string | null {

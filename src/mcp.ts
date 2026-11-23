@@ -10,14 +10,14 @@ import { loadConfig } from "./core/config.js";
 import { runCheckCommand } from "./core/check-runner.js";
 import { createCheckEvidence, validateEvidenceAgainstPlan } from "./core/evidence-loader.js";
 import { computeStatusAndExitCode, type CliStatus, type ExitCode } from "./core/exit-codes.js";
-import { listAvailablePresets, resolvePreset } from "./core/presets.js";
+import { listAvailablePresets, resolvePreset, evaluateVerdictGate } from "./core/presets.js";
 
 export interface StoredRun {
   runId: string;
   createdAt: number;
   ledger: Ledger<unknown, string>;
   diffSha?: string | undefined;
-  verdictGateBlocked?: boolean | undefined;
+  preset?: { id: string; version: number; schemaHash?: string | undefined } | undefined;
   repoPath: string;
   status: CliStatus;
   exitCode: ExitCode;
@@ -200,7 +200,7 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
         runId = storeRun({
           ledger,
           diffSha,
-          verdictGateBlocked: status === "blocked",
+          preset: res.envelope?.preset,
           repoPath: targetRepo,
           status,
           exitCode: res.exitCode,
@@ -421,12 +421,33 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
         escalateOnReview: args.escalateOnReview,
       });
 
+      let verdictGateBlocked = false;
+      if (stored.preset?.id) {
+        const presetSpec =
+          stored.preset.version !== undefined
+            ? `${stored.preset.id}@${stored.preset.version}`
+            : stored.preset.id;
+        const resolvedPreset = resolvePreset(presetSpec);
+        if (stored.preset.schemaHash && resolvedPreset.schemaHash !== stored.preset.schemaHash) {
+          throw new Error(
+            `Preset '${presetSpec}' schemaHash mismatch during adjudication gate re-evaluation.`,
+          );
+        }
+        const answeredOutputs: Array<{ label: string; output: Record<string, unknown> }> = [];
+        for (const [label, wRecord] of Object.entries(stored.ledger.witnesses)) {
+          if (wRecord.status === "answered" && wRecord.output) {
+            answeredOutputs.push({ label, output: wRecord.output as Record<string, unknown> });
+          }
+        }
+        verdictGateBlocked = evaluateVerdictGate(resolvedPreset.gate, answeredOutputs).blocked;
+      }
+
       const { status, exitCode } = computeStatusAndExitCode({
         gating: true,
         answeredCount: stored.ledger.quorum.answered,
         totalWitnesses: stored.ledger.quorum.listed,
         adjudicationVerdict: adj.verdict,
-        verdictGateBlocked: stored.verdictGateBlocked,
+        verdictGateBlocked,
       });
 
       const reply =

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { loadAndNormalizeSchema } from "./schema-loader.js";
-import { resolvePreset } from "./presets.js";
+import { resolvePreset, evaluateVerdictGate } from "./presets.js";
 import { checkWitnessConsistency } from "./consistency.js";
 
 describe("schema-loader.ts, presets.ts & consistency.ts", () => {
@@ -214,6 +214,51 @@ describe("schema-loader.ts, presets.ts & consistency.ts", () => {
       expect(levelProp.type).toEqual(["string", "null"]);
       expect(levelProp.enum).toEqual(["low", "high", null]);
       expect(res.normalizedSchema["required"] as string[]).toContain("level");
+    });
+  });
+
+  describe("evaluateVerdictGate", () => {
+    it("evaluates any, majority, and all quorums and compound clauses", () => {
+      const crGate = resolvePreset("code-review").gate;
+      expect(crGate).toBeDefined();
+
+      expect(
+        evaluateVerdictGate(crGate, [
+          {
+            label: "a",
+            output: { hasBlockingIssue: false, securityConcern: false, weakensTests: false },
+          },
+          {
+            label: "b",
+            output: { hasBlockingIssue: true, securityConcern: false, weakensTests: false },
+          },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["b"] });
+
+      expect(
+        evaluateVerdictGate({ quorum: "majority", anyOf: [[{ field: "flag", equals: true }]] }, [
+          { label: "a", output: { flag: true } },
+          { label: "b", output: { flag: false } },
+          { label: "c", output: { flag: false } },
+        ]),
+      ).toEqual({ blocked: false, triggeredBy: ["a"] });
+
+      expect(
+        evaluateVerdictGate({ quorum: "all", anyOf: [[{ field: "flag", equals: true }]] }, [
+          { label: "a", output: { flag: true } },
+          { label: "b", output: { flag: true } },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["a", "b"] });
+
+      const secGate = resolvePreset("security-audit").gate;
+      expect(
+        evaluateVerdictGate(secGate, [
+          { label: "a", output: { hasVulnerability: true, severity: "low" } },
+          { label: "b", output: { hasVulnerability: true, severity: "critical" } },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["b"] });
+
+      expect(evaluateVerdictGate(crGate, [])).toEqual({ blocked: false, triggeredBy: [] });
     });
   });
 });

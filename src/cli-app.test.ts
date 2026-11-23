@@ -7,6 +7,7 @@ import { corroborate, DissentArgumentError } from "dissent";
 import { MockLanguageModelV4 } from "ai/test";
 import { main } from "./cli-app.js";
 import { EXIT_CODES } from "./core/exit-codes.js";
+import { translateDirectModelId } from "./core/models.js";
 
 describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
   it("presets command lists available presets and exits 0", async () => {
@@ -532,6 +533,355 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
       );
       expect(adjCode).toBe(EXIT_CODES.CLEAN);
       expect(JSON.parse(adjOut).adjudication.verdict).toBe("confirmed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("M1: repeatable -f/--files and -m/--models do not swallow positional patch target", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-m1-"));
+    const ctxFile = path.join(tmpDir, "ctx.ts");
+    const patchFile = path.join(tmpDir, "change.diff");
+    fs.writeFileSync(ctxFile, "export const x = 1;\n", "utf8");
+    fs.writeFileSync(
+      patchFile,
+      "diff --git a/ctx.ts b/ctx.ts\n--- a/ctx.ts\n+++ a/ctx.ts\n@@ -1 +1 @@\n-export const x = 1;\n+export const x = 2;\n",
+      "utf8",
+    );
+    try {
+      let out = "";
+      let err = "";
+      const code = await main(
+        [
+          "review",
+          "-f",
+          ctxFile,
+          "-m",
+          "openai/gpt-4o-mini",
+          "-m",
+          "google/gemini-2.5-flash",
+          patchFile,
+          "--dry-run",
+        ],
+        {
+          cwd: tmpDir,
+          stdout: (m) => (out += m),
+          stderr: (m) => (err += m),
+        },
+      );
+      expect(code, err).toBe(EXIT_CODES.CLEAN);
+      const parsed = JSON.parse(out);
+      expect(parsed.diff.target).toBe("patch-file");
+      expect(parsed.contextFiles).toContain(ctxFile);
+      expect(parsed.routes.length).toBe(2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("end-to-end C1: B2 adjudicate re-evaluates gate, B3 --no-epistemic-exit never suppresses blocked, B4 envelope.gate & text banner", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-c1-e2e-"));
+    const tmpPatch = path.join(tmpDir, "change.diff");
+    const ledgerPath = path.join(tmpDir, "blocked-envelope.json");
+    fs.writeFileSync(
+      tmpPatch,
+      "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      "utf8",
+    );
+
+    const makeBlocking = (provider: string, modelId: string) =>
+      new MockLanguageModelV4({
+        provider,
+        modelId,
+        doGenerate: (async () => ({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                contextSufficient: true,
+                hasBlockingIssue: true,
+                weakensTests: false,
+                changesPublicApi: false,
+                securityConcern: false,
+                introducesRegressionRisk: "low",
+                missingTests: false,
+                affectedAreas: ["tests"],
+                summary: "Blocking issue",
+                blockingIssues: "Auth bypass",
+              }),
+            },
+          ],
+          finishReason: { unified: "stop", raw: "stop" },
+          warnings: [],
+          usage: {
+            inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 10, text: 10, reasoning: 0 },
+          },
+          rawCall: { rawPrompt: null, rawSettings: {} },
+        })) as any,
+      });
+
+    const makeFailing = (provider: string, modelId: string) =>
+      new MockLanguageModelV4({
+        provider,
+        modelId,
+        doGenerate: async () => {
+          throw new Error("timeout");
+        },
+      });
+
+    try {
+      // 1. Unanimous blocking review with --save-ledger and text output (B4)
+      let textOut = "";
+      const revCode = await main(["review", tmpPatch, "--save-ledger", ledgerPath], {
+        stdout: (m) => (textOut += m),
+        stderr: () => {},
+        modelResolverDeps: { env: { AI_GATEWAY_API_KEY: "test-key" } },
+        customCorroborate: (opts) =>
+          corroborate({
+            ...opts,
+            witnesses: {
+              a: makeBlocking("provider-a", "model-a"),
+              b: makeBlocking("provider-b", "model-b"),
+            } as any,
+          }),
+      });
+      expect(revCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      expect(textOut).toContain("## Verdict gate: BLOCKED (a, b)");
+
+      const savedEnv = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
+      expect(savedEnv.gate.blocked).toBe(true);
+      expect(savedEnv.gate.triggeredBy).toEqual(["a", "b"]);
+
+      // 2. B2: adjudicate with a passing check MUST still exit 2 (blocked)
+      let adjOut = "";
+      const adjCode = await main(
+        ["adjudicate", ledgerPath, "--check", 'node -e "process.exit(0)"', "--format", "json"],
+        { stdout: (m) => (adjOut += m), stderr: () => {} },
+      );
+      expect(adjCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      const parsedAdj = JSON.parse(adjOut);
+      expect(parsedAdj.status).toBe("blocked");
+      expect(parsedAdj.gate.blocked).toBe(true);
+
+      // 3. B3: --no-epistemic-exit with blocked + answered = 1 MUST still exit 2 (blocked)
+      let oneOut = "";
+      const oneCode = await main(["review", tmpPatch, "--no-epistemic-exit", "--format", "json"], {
+        stdout: (m) => (oneOut += m),
+        stderr: () => {},
+        modelResolverDeps: { env: { AI_GATEWAY_API_KEY: "test-key" } },
+        customCorroborate: (opts) =>
+          corroborate({
+            ...opts,
+            witnesses: {
+              a: makeBlocking("provider-a", "model-a"),
+              b: makeFailing("provider-b", "model-b"),
+            } as any,
+          }),
+      });
+      expect(oneCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      expect(JSON.parse(oneOut).status).toBe("blocked");
+
+      // 4. B3: --no-epistemic-exit with blocked + uncertain MUST still exit 2 (blocked)
+      const evPath = path.join(tmpDir, "uncertain-ev.json");
+      fs.writeFileSync(
+        evPath,
+        JSON.stringify({
+          source: "unrelated-tool",
+          outcome: "pass",
+          claim: { path: "/weakensTests", value: false },
+        }),
+        "utf8",
+      );
+      let uncOut = "";
+      const uncCode = await main(
+        ["adjudicate", ledgerPath, "--evidence", evPath, "--no-epistemic-exit", "--format", "json"],
+        { stdout: (m) => (uncOut += m), stderr: () => {} },
+      );
+      expect(uncCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      expect(JSON.parse(uncOut).status).toBe("blocked");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("B5 & custom --schema: resolves bare --author-model cleanly, warns on unmatched bare ID, and disables gate for --schema", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-b5-"));
+    const tmpPatch = path.join(tmpDir, "change.diff");
+    fs.writeFileSync(
+      tmpPatch,
+      "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      "utf8",
+    );
+    const makeOk = (provider: string, modelId: string) =>
+      new MockLanguageModelV4({
+        provider,
+        modelId,
+        doGenerate: (async () => ({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                contextSufficient: true,
+                hasBlockingIssue: true,
+                weakensTests: false,
+                changesPublicApi: false,
+                securityConcern: false,
+                introducesRegressionRisk: "low",
+                missingTests: false,
+                affectedAreas: ["tests"],
+                summary: "Ok",
+                blockingIssues: "",
+              }),
+            },
+          ],
+          finishReason: { unified: "stop", raw: "stop" },
+          warnings: [],
+          usage: {
+            inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 10, text: 10, reasoning: 0 },
+          },
+          rawCall: { rawPrompt: null, rawSettings: {} },
+        })) as any,
+      });
+
+    try {
+      // Bare --author-model resolves to canonical openai/gpt-4o-mini without crashing dissent
+      let capturedProvenance: unknown;
+      const bareCode = await main(
+        [
+          "review",
+          tmpPatch,
+          "--models",
+          "openai/gpt-4o-mini,google/gemini-2.5-flash,zai/glm-4.7-flash",
+          "--author-model",
+          "gpt-4o-mini",
+          "--format",
+          "json",
+        ],
+        {
+          stdout: () => {},
+          stderr: () => {},
+          modelResolverDeps: {
+            env: { AI_GATEWAY_API_KEY: "test-key" },
+            customLoader: (r) => makeOk(r.provider, r.modelId),
+          },
+          customCorroborate: (opts) => {
+            capturedProvenance = opts.provenance;
+            return corroborate(opts);
+          },
+        },
+      );
+      expect(bareCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      expect((capturedProvenance as any)?.authorModels).toEqual(["openai/gpt-4o-mini"]);
+
+      // O1: direct:anthropic dotted model ID translates to dashed canonical ID for dissent exclusion
+      let directOut = "";
+      let directErr = "";
+      const directCode = await main(
+        [
+          "review",
+          tmpPatch,
+          "-m",
+          "direct:anthropic/claude-sonnet-4.5",
+          "-m",
+          "direct:openai/gpt-4o-mini",
+          "-m",
+          "direct:google/gemini-2.5-flash",
+          "--author-model",
+          "anthropic/claude-sonnet-4.5",
+          "--format",
+          "json",
+        ],
+        {
+          stdout: (m) => (directOut += m),
+          stderr: (m) => (directErr += m),
+          modelResolverDeps: {
+            env: {
+              ANTHROPIC_API_KEY: "test-key",
+              OPENAI_API_KEY: "test-key",
+              GOOGLE_GENERATIVE_AI_API_KEY: "test-key",
+            },
+            customLoader: (r) => makeOk(r.provider, translateDirectModelId(r.provider, r.modelId)),
+          },
+          customCorroborate: (opts) => corroborate(opts),
+        },
+      );
+      expect(directCode, directErr).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      const parsedDirect = JSON.parse(directOut);
+      expect(parsedDirect.authorExclusionMatched).toBe(true);
+      expect(parsedDirect.ledger.independence.excludedWitnesses.length).toBe(1);
+
+      // Unmatched bare --author-model warns without crashing
+      let warnErr = "";
+      let unmatchedOut = "";
+      const unmatchedCode = await main(
+        [
+          "review",
+          tmpPatch,
+          "--models",
+          "openai/gpt-4o-mini,google/gemini-2.5-flash",
+          "--author-model",
+          "nonexistent-bare-model",
+          "--format",
+          "json",
+        ],
+        {
+          stdout: (m) => (unmatchedOut += m),
+          stderr: (m) => (warnErr += m),
+          modelResolverDeps: {
+            env: { AI_GATEWAY_API_KEY: "test-key" },
+            customLoader: (r) => makeOk(r.provider, r.modelId),
+          },
+          customCorroborate: (opts) => corroborate(opts),
+        },
+      );
+      expect(unmatchedCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      expect(warnErr).toContain("did not match any requested witness");
+      expect(JSON.parse(unmatchedOut).authorExclusionMatched).toBe(false);
+
+      // Custom --schema disables verdict gate (gate: null)
+      let schemaOut = "";
+      const customSchema = JSON.stringify({
+        type: "object",
+        required: ["hasBlockingIssue"],
+        properties: { hasBlockingIssue: { type: "boolean" } },
+      });
+      const makeCustomModel = (provider: string, modelId: string) =>
+        new MockLanguageModelV4({
+          provider,
+          modelId,
+          doGenerate: (async () => ({
+            content: [{ type: "text", text: JSON.stringify({ hasBlockingIssue: true }) }],
+            finishReason: { unified: "stop", raw: "stop" },
+            warnings: [],
+            usage: {
+              inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 10, text: 10, reasoning: 0 },
+            },
+            rawCall: { rawPrompt: null, rawSettings: {} },
+          })) as any,
+        });
+      const schemaCode = await main(
+        ["review", tmpPatch, "--schema", customSchema, "--format", "json"],
+        {
+          stdout: (m) => (schemaOut += m),
+          stderr: () => {},
+          modelResolverDeps: { env: { AI_GATEWAY_API_KEY: "test-key" } },
+          customCorroborate: (opts) =>
+            corroborate({
+              ...opts,
+              witnesses: {
+                a: makeCustomModel("provider-a", "model-a"),
+                b: makeCustomModel("provider-b", "model-b"),
+              } as any,
+            }),
+        },
+      );
+      expect(schemaCode).toBe(EXIT_CODES.CLEAN);
+      const parsedSchema = JSON.parse(schemaOut);
+      expect(parsedSchema.gate).toBeNull();
+      expect(parsedSchema.status).toBe("clear");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

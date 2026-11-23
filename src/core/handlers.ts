@@ -12,13 +12,17 @@ import {
 } from "dissent";
 import type { LanguageModel } from "ai";
 import { loadDiff, loadContext, type LoadedDiffResult } from "./context-loader.js";
-import { resolvePreset, evaluateVerdictGate, type ResolvedPreset } from "./presets.js";
+import {
+  resolvePreset,
+  evaluateVerdictGate,
+  type ResolvedPreset,
+  type PresetGateRule,
+} from "./presets.js";
 import { loadAndNormalizeSchema } from "./schema-loader.js";
 import {
   resolveWitnessRoutes,
   createWitnessModels,
-  normalizeAuthorModel,
-  matchesAuthorModel,
+  resolveAuthorExclusions,
   type ModelResolverDeps,
   type ParsedWitnessRoute,
 } from "./models.js";
@@ -117,6 +121,7 @@ export interface AskOptions {
 
 export interface AdjudicateOptions {
   ledgerPath: string;
+  preset?: string | undefined;
   evidence?: string[] | undefined;
   check?: string | undefined;
   checkCwd?: string | undefined;
@@ -128,6 +133,12 @@ export interface AdjudicateOptions {
   signal?: AbortSignal | undefined;
 }
 
+export interface GateEnvelopeResult {
+  rule: PresetGateRule | null;
+  blocked: boolean;
+  triggeredBy: string[];
+}
+
 export interface CliEnvelope {
   protocol: "dissent-cli/1";
   exitCode: ExitCode;
@@ -135,6 +146,7 @@ export interface CliEnvelope {
   gating: boolean;
   blind: boolean;
   preset?: { id: string; version: number; templateHash: string; schemaHash?: string } | undefined;
+  gate?: GateEnvelopeResult | null | undefined;
   diff?: LoadedDiffResult["meta"] | undefined;
   contextFiles?: string[] | undefined;
   contextBytes?: number | undefined;
@@ -304,16 +316,28 @@ export async function handleReview(
     return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Model error" };
   }
 
-  // Author exclusion setup & pre-dispatch check
-  const authorModels = options.authorModel ? [normalizeAuthorModel(options.authorModel)] : [];
+  // Author exclusion setup & pre-dispatch check (resolve bare/dot-dash to canonical routes)
   const excludeAuthor = options.authorModel ? (options.excludeAuthor ?? true) : false;
-  if (excludeAuthor && authorModels.length > 0) {
-    const remaining = parsedRoutes.filter(
-      (r) => !authorModels.some((a) => matchesAuthorModel(r, a)),
-    );
-    if (remaining.length < 2) {
+  const matchedAuthorRoutes =
+    excludeAuthor && options.authorModel
+      ? resolveAuthorExclusions(parsedRoutes, options.authorModel)
+      : [];
+  let authorExclusionMatched = true;
+  if (excludeAuthor && options.authorModel) {
+    if (matchedAuthorRoutes.length === 0) {
+      authorExclusionMatched = false;
       writeErr(
-        `Error: Author exclusion leaves fewer than 2 witnesses (${remaining.length} remaining). Add more models or disable author exclusion.\n`,
+        `Warning: Author model '${options.authorModel}' did not match any requested witness identifiers (${parsedRoutes.map((r) => r.route).join(", ")}).\n`,
+      );
+      if (options.strictAuthorMatch) {
+        return {
+          exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          output: "Strict author match failed",
+        };
+      }
+    } else if (parsedRoutes.length - matchedAuthorRoutes.length < 2) {
+      writeErr(
+        `Error: Author exclusion leaves fewer than 2 witnesses (${parsedRoutes.length - matchedAuthorRoutes.length} remaining). Add more models or disable author exclusion.\n`,
       );
       return {
         exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
@@ -402,7 +426,10 @@ export async function handleReview(
   // 9. Execute corroborate
   const prompt = `${resolvedPreset.promptTemplate}\n\n=== Context Files ===\n${contextRes.contextText || "(No additional context files)"}\n\n=== Code Diff ===\n${diffRes.diffText}`;
 
-  const provenance = authorModels.length > 0 ? { authorModels, excludeAuthor } : undefined;
+  const provenance =
+    excludeAuthor && matchedAuthorRoutes.length > 0
+      ? { authorModels: matchedAuthorRoutes, excludeAuthor: true }
+      : undefined;
 
   const corroborateFn = deps.customCorroborate ?? corroborate;
   const timeoutMs = options.timeout ?? options.repoConfig?.timeout ?? 180_000;
@@ -452,11 +479,10 @@ export async function handleReview(
   }
 
   // Author exclusion match check
-  let authorExclusionMatched = true;
-  if (excludeAuthor && authorModels.length > 0) {
+  if (excludeAuthor && matchedAuthorRoutes.length > 0) {
     if (ledger.independence.excludedWitnesses.length === 0) {
       authorExclusionMatched = false;
-      const warnMsg = `Warning: Author model '${authorModels.join(", ")}' did not match any requested witness identifiers.\n`;
+      const warnMsg = `Warning: Author model '${matchedAuthorRoutes.join(", ")}' did not match any requested witness identifiers.\n`;
       writeErr(warnMsg);
       if (options.strictAuthorMatch) {
         return {
@@ -489,7 +515,13 @@ export async function handleReview(
     unanimousContextInsufficient = true;
   }
 
-  const gateResult = evaluateVerdictGate(resolvedPreset.gate, answeredWitnessOutputs);
+  const gateEnvelope: GateEnvelopeResult | null =
+    !customSchemaInput && resolvedPreset.gate
+      ? {
+          rule: resolvedPreset.gate,
+          ...evaluateVerdictGate(resolvedPreset.gate, answeredWitnessOutputs),
+        }
+      : null;
 
   // 10. Adjudicate if evidence or check is present
   const evidenceList: Evidence[] = [];
@@ -527,7 +559,7 @@ export async function handleReview(
     noEpistemicExit: options.noEpistemicExit,
     unanimousContextInsufficient,
     truncatedDiff: diffRes.meta.truncated && !options.allowTruncate,
-    verdictGateBlocked: gateResult.blocked,
+    verdictGateBlocked: gateEnvelope?.blocked ?? false,
   });
 
   const envelope: CliEnvelope = {
@@ -536,12 +568,15 @@ export async function handleReview(
     status,
     gating: true,
     blind: true,
-    preset: {
-      id: resolvedPreset.id,
-      version: resolvedPreset.version,
-      templateHash: resolvedPreset.templateHash,
-      schemaHash: resolvedPreset.schemaHash,
-    },
+    preset: customSchemaInput
+      ? undefined
+      : {
+          id: resolvedPreset.id,
+          version: resolvedPreset.version,
+          templateHash: resolvedPreset.templateHash,
+          schemaHash: resolvedPreset.schemaHash,
+        },
+    gate: gateEnvelope,
     diff: diffRes.meta,
     contextFiles: contextRes.contextFiles,
     contextBytes: contextRes.contextBytes,
@@ -567,6 +602,9 @@ export async function handleReview(
       ledger,
       adjudicationResult ? { adjudication: adjudicationResult } : undefined,
     );
+    if (gateEnvelope?.blocked) {
+      rendered += `\n\n## Verdict gate: BLOCKED (${gateEnvelope.triggeredBy.join(", ")})\n`;
+    }
     if (adjudicationResult) {
       rendered += `\n\n## Adjudication: ${adjudicationResult.verdict.toUpperCase()}\n`;
       rendered += `Verdict Reason: ${adjudicationResult.verdictReason}\n`;
@@ -824,13 +862,23 @@ export async function handleAdjudicate(
   // 3. Parse ledger file (supports raw Ledger or CliEnvelope wrapper)
   let ledger: Ledger<unknown, string>;
   let envelopeDiffSha = "";
+  let isEnvelope = false;
+  let envelopePreset:
+    | { id: string; version: number; templateHash: string; schemaHash?: string }
+    | undefined;
+  let hadExplicitNullGate = false;
   try {
     const raw = fs.readFileSync(fullLedgerPath, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (parsed["protocol"] === "dissent-cli/1" && parsed["ledger"]) {
+      isEnvelope = true;
       ledger = parsed["ledger"] as Ledger<unknown, string>;
       const diffMeta = parsed["diff"] as { sha256?: string } | undefined;
       envelopeDiffSha = diffMeta?.sha256 ?? "";
+      envelopePreset = parsed["preset"] as
+        | { id: string; version: number; templateHash: string; schemaHash?: string }
+        | undefined;
+      hadExplicitNullGate = parsed["gate"] === null;
     } else {
       ledger = parsed as unknown as Ledger<unknown, string>;
     }
@@ -848,6 +896,110 @@ export async function handleAdjudicate(
       exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
       output: "Invalid Dissent ledger format",
     };
+  }
+
+  // 3b. Resolve preset and re-evaluate verdict gate (B2)
+  const answeredWitnessOutputs: Array<{ label: string; output: Record<string, unknown> }> = [];
+  for (const [label, wRecord] of Object.entries(ledger.witnesses)) {
+    if (wRecord.status === "answered" && wRecord.output) {
+      answeredWitnessOutputs.push({ label, output: wRecord.output as Record<string, unknown> });
+    }
+  }
+
+  let gateEnvelope: GateEnvelopeResult | null = null;
+  let adjudicatedPresetMeta = envelopePreset;
+  if (isEnvelope) {
+    if (envelopePreset?.id) {
+      const presetSpec =
+        envelopePreset.version !== undefined
+          ? `${envelopePreset.id}@${envelopePreset.version}`
+          : envelopePreset.id;
+      let resolvedPreset: ResolvedPreset;
+      try {
+        resolvedPreset = resolvePreset(presetSpec);
+      } catch (err) {
+        writeErr(
+          `Error loading envelope preset '${presetSpec}' for gate evaluation: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+        return {
+          exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          output: "Envelope preset unavailable",
+        };
+      }
+      if (envelopePreset.schemaHash && resolvedPreset.schemaHash !== envelopePreset.schemaHash) {
+        writeErr(
+          `Error: Envelope preset '${presetSpec}' schemaHash mismatch (expected ${envelopePreset.schemaHash}, got ${resolvedPreset.schemaHash}).\n`,
+        );
+        return {
+          exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          output: "Envelope preset schemaHash mismatch",
+        };
+      }
+      if (resolvedPreset.gate) {
+        gateEnvelope = {
+          rule: resolvedPreset.gate,
+          ...evaluateVerdictGate(resolvedPreset.gate, answeredWitnessOutputs),
+        };
+      }
+    } else if (!hadExplicitNullGate) {
+      if (!options.preset) {
+        writeErr(
+          "Error: Envelope has no preset metadata for verdict gate evaluation. Pass --preset <name>.\n",
+        );
+        return {
+          exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          output: "Missing preset for gate evaluation",
+        };
+      }
+      let resolvedPreset: ResolvedPreset;
+      try {
+        resolvedPreset = resolvePreset(options.preset);
+      } catch (err) {
+        writeErr(`Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`);
+        return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Preset error" };
+      }
+      adjudicatedPresetMeta = {
+        id: resolvedPreset.id,
+        version: resolvedPreset.version,
+        templateHash: resolvedPreset.templateHash,
+        schemaHash: resolvedPreset.schemaHash,
+      };
+      if (resolvedPreset.gate) {
+        gateEnvelope = {
+          rule: resolvedPreset.gate,
+          ...evaluateVerdictGate(resolvedPreset.gate, answeredWitnessOutputs),
+        };
+      }
+    }
+  } else {
+    if (!options.preset) {
+      writeErr(
+        "Error: Raw ledger has no preset metadata for verdict gate evaluation. Pass --preset <name> or provide a dissent-cli/1 envelope.\n",
+      );
+      return {
+        exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        output: "Raw ledger missing preset for gate evaluation",
+      };
+    }
+    let resolvedPreset: ResolvedPreset;
+    try {
+      resolvedPreset = resolvePreset(options.preset);
+    } catch (err) {
+      writeErr(`Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`);
+      return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: "Preset error" };
+    }
+    adjudicatedPresetMeta = {
+      id: resolvedPreset.id,
+      version: resolvedPreset.version,
+      templateHash: resolvedPreset.templateHash,
+      schemaHash: resolvedPreset.schemaHash,
+    };
+    if (resolvedPreset.gate) {
+      gateEnvelope = {
+        rule: resolvedPreset.gate,
+        ...evaluateVerdictGate(resolvedPreset.gate, answeredWitnessOutputs),
+      };
+    }
   }
 
   // 4. Load evidence files
@@ -946,6 +1098,7 @@ export async function handleAdjudicate(
     totalWitnesses: ledger.quorum.listed,
     adjudicationVerdict: adjudicationResult.verdict,
     noEpistemicExit: options.noEpistemicExit,
+    verdictGateBlocked: gateEnvelope?.blocked ?? false,
   });
 
   const envelope: CliEnvelope = {
@@ -954,6 +1107,8 @@ export async function handleAdjudicate(
     status,
     gating: true,
     blind: true,
+    preset: adjudicatedPresetMeta,
+    gate: gateEnvelope,
     authorExclusionMatched: true,
     consistencyWarnings: [],
     ledger,
@@ -965,7 +1120,11 @@ export async function handleAdjudicate(
     rendered = JSON.stringify(envelope, null, 2);
     writeOut(rendered + "\n");
   } else {
+    const gateHeader = gateEnvelope?.blocked
+      ? `## Verdict gate: BLOCKED (${gateEnvelope.triggeredBy.join(", ")})\n\n`
+      : "";
     rendered =
+      gateHeader +
       `## Dissent Adjudication Report\n\n` +
       `- **Verdict:** ${adjudicationResult.verdict.toUpperCase()}\n` +
       `- **Status:** ${status}\n` +

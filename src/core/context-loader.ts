@@ -149,6 +149,7 @@ export function getUntrackedFilesDiff(
   diffText: string;
   untrackedFiles: string[];
   blockedFiles: string[];
+  truncated: boolean;
 } {
   let lsOut: Buffer;
   try {
@@ -158,7 +159,7 @@ export function getUntrackedFilesDiff(
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch {
-    return { diffText: "", untrackedFiles: [], blockedFiles: [] };
+    return { diffText: "", untrackedFiles: [], blockedFiles: [], truncated: false };
   }
 
   const filePaths = lsOut
@@ -170,6 +171,7 @@ export function getUntrackedFilesDiff(
   const blockedFiles: string[] = [];
   let diffText = "";
   let totalBytes = 0;
+  let truncated = false;
 
   for (const filePath of filePaths) {
     const safePath = resolveSafeRepoFile(repoRoot, filePath);
@@ -186,9 +188,11 @@ export function getUntrackedFilesDiff(
       if (stat.isDirectory() || stat.isSymbolicLink()) continue;
       if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
         blockedFiles.push(filePath);
+        truncated = true;
         continue;
       }
       if (totalBytes + stat.size > maxUntrackedTotalBytes) {
+        truncated = true;
         break;
       }
 
@@ -215,7 +219,7 @@ export function getUntrackedFilesDiff(
     }
   }
 
-  return { diffText, untrackedFiles, blockedFiles };
+  return { diffText, untrackedFiles, blockedFiles, truncated };
 }
 
 export function extractChangedFilesFromDiff(diffText: string): string[] {
@@ -250,6 +254,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   let rawDiff = "";
   let target: DiffMetadata["target"] = "working-tree";
   let untrackedIncluded = false;
+  let untrackedTruncated = false;
   let baseSha: string | undefined = options.base;
   let headSha: string | undefined;
 
@@ -358,6 +363,9 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
       rawDiff += `\n${untracked.diffText}`;
       untrackedIncluded = true;
     }
+    if (untracked.truncated) {
+      untrackedTruncated = true;
+    }
   }
 
   const sourceSha256 = crypto.createHash("sha256").update(rawDiff).digest("hex");
@@ -379,7 +387,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
 
   // 3. Measure against maxDiffBytes & truncate if necessary
   const reviewedBytes = Buffer.byteLength(diffClean, "utf8");
-  let truncated = false;
+  let truncated = untrackedTruncated;
   let finalText = diffClean;
 
   if (reviewedBytes > maxDiffBytes) {

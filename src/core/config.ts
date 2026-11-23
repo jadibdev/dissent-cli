@@ -6,6 +6,7 @@ import { resolveGitRoot } from "./context-loader.js";
 
 export const RepoConfigSchema = z
   .object({
+    $schema: z.string().optional(),
     models: z.array(z.string().min(1)).optional(),
     format: z.enum(["text", "json"]).optional(),
     failOn: z.enum(["clear", "warnings", "review-required"]).optional(),

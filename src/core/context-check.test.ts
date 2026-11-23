@@ -259,5 +259,29 @@ diff --git a/.env.local b/.env.local
         fs.rmSync(tmpRepo, { recursive: true, force: true });
       }
     });
+
+    it("sets truncated: true when untracked files exceed total maxDiffBytes cap", () => {
+      const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-untracked-cap-"));
+      try {
+        execFileSync("git", ["init"], { cwd: tmpRepo, stdio: "ignore" });
+        execFileSync("git", ["config", "user.email", "test@example.com"], {
+          cwd: tmpRepo,
+          stdio: "ignore",
+        });
+        execFileSync("git", ["config", "user.name", "Test"], { cwd: tmpRepo, stdio: "ignore" });
+
+        fs.writeFileSync(path.join(tmpRepo, "init.ts"), "export const a = 1;\n", "utf8");
+        execFileSync("git", ["add", "init.ts"], { cwd: tmpRepo, stdio: "ignore" });
+        execFileSync("git", ["commit", "-m", "init"], { cwd: tmpRepo, stdio: "ignore" });
+
+        fs.writeFileSync(path.join(tmpRepo, "big1.ts"), "x".repeat(600), "utf8");
+        fs.writeFileSync(path.join(tmpRepo, "big2.ts"), "y".repeat(600), "utf8");
+
+        const diffRes = loadDiff({ cwd: tmpRepo, maxDiffBytes: 700 });
+        expect(diffRes.meta.truncated).toBe(true);
+      } finally {
+        fs.rmSync(tmpRepo, { recursive: true, force: true });
+      }
+    });
   });
 });

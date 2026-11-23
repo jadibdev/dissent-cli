@@ -70,6 +70,22 @@ export function matchesAuthorModel(route: ParsedWitnessRoute, authorModel: strin
   return false;
 }
 
+export function resolveAuthorExclusions(
+  routes: ParsedWitnessRoute[],
+  authorModel: string,
+): string[] {
+  const excluded = new Set<string>();
+  for (const r of routes) {
+    if (!matchesAuthorModel(r, authorModel)) continue;
+    if (r.scheme === "direct") {
+      excluded.add(`${r.provider}/${translateDirectModelId(r.provider, r.modelId)}`);
+    } else {
+      excluded.add(r.route);
+    }
+  }
+  return Array.from(excluded);
+}
+
 export function sanitizeAutoLabel(raw: string): string {
   // strip gateway: / direct:
   let clean = raw.replace(/^(gateway|direct):/, "");

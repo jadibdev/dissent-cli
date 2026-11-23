@@ -70,7 +70,10 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
 
   it("exits 1 if neither evidence nor check is provided", async () => {
     let err = "";
-    const res = await handleAdjudicate({ ledgerPath }, { stderr: (m) => (err += m) });
+    const res = await handleAdjudicate(
+      { ledgerPath, preset: "code-review" },
+      { stderr: (m) => (err += m) },
+    );
     expect(res.exitCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
     expect(err).toContain("At least one --evidence file or --check command must be provided");
   });
@@ -105,6 +108,7 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
     const res = await handleAdjudicate(
       {
         ledgerPath,
+        preset: "code-review",
         evidence: [badEvidencePath],
       },
       { stderr: (m) => (err += m) },
@@ -113,11 +117,25 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
     expect(err).toContain("unknown-path");
   });
 
+  it("exits 1 when raw ledger has no preset metadata and --preset is omitted", async () => {
+    let err = "";
+    const res = await handleAdjudicate(
+      {
+        ledgerPath,
+        check: 'node -e "process.exit(0)"',
+      },
+      { stderr: (m) => (err += m) },
+    );
+    expect(res.exitCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+    expect(err).toContain("Raw ledger has no preset metadata");
+  });
+
   it("adjudicates passing check to confirmed verdict with exit 0", async () => {
     let out = "";
     const res = await handleAdjudicate(
       {
         ledgerPath,
+        preset: "code-review",
         check: 'node -e "process.exit(0)"',
       },
       { stdout: (m) => (out += m) },
@@ -132,6 +150,7 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
     const res = await handleAdjudicate(
       {
         ledgerPath,
+        preset: "code-review",
         check: 'node -e "process.exit(1)"',
       },
       { stdout: (m) => (out += m) },
@@ -146,6 +165,7 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
     const res = await handleAdjudicate(
       {
         ledgerPath,
+        preset: "code-review",
         check: 'node -e "process.exit(0)"',
         format: "json",
       },
@@ -183,6 +203,7 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
     const res = await handleAdjudicate(
       {
         ledgerPath,
+        preset: "code-review",
         evidence: [validEvidencePath],
         format: "json",
       },
@@ -226,6 +247,7 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
 
     const res2 = await handleAdjudicate({
       ledgerPath: splitPath,
+      preset: "bug-diagnosis",
       evidence: [evPath],
     });
     expect(res2.adjudication?.verdict).toBe("uncertain");
@@ -233,6 +255,7 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
 
     const res0 = await handleAdjudicate({
       ledgerPath: splitPath,
+      preset: "bug-diagnosis",
       evidence: [evPath],
       noEpistemicExit: true,
     });
@@ -242,7 +265,16 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
   it("integrates via main(['adjudicate', ...]) CLI seam", async () => {
     let out = "";
     const code = await main(
-      ["adjudicate", ledgerPath, "--check", 'node -e "process.exit(0)"', "--format", "json"],
+      [
+        "adjudicate",
+        ledgerPath,
+        "--preset",
+        "code-review",
+        "--check",
+        'node -e "process.exit(0)"',
+        "--format",
+        "json",
+      ],
       { stdout: (m) => (out += m) },
     );
     expect(code).toBe(EXIT_CODES.CLEAN);

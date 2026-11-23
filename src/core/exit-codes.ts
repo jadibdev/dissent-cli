@@ -54,25 +54,24 @@ export function computeStatusAndExitCode(opts: ComputeExitCodeOptions): {
     return { status: "rejected", exitCode: EXIT_CODES.DETERMINISTIC_REJECTION };
   }
 
-  // 4. Quorum collapsed to 1 answered -> exit 2 (epistemic attention required)
+  // 4. Preset verdict gate (NEVER suppressed by --no-epistemic-exit; beats answered=1, uncertain, and confirmed)
+  if (opts.verdictGateBlocked) {
+    return { status: "blocked", exitCode: EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED };
+  }
+
+  // 5. Quorum collapsed to 1 answered -> exit 2 (epistemic attention required)
   if (opts.answeredCount === 1) {
     const code = opts.noEpistemicExit ? EXIT_CODES.CLEAN : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
     return { status: "insufficient-quorum", exitCode: code };
   }
 
-  // 5. Remaining adjudication verdicts
+  // 6. Remaining adjudication verdicts
   if (opts.adjudicationVerdict) {
     if (opts.adjudicationVerdict === "uncertain") {
       const code = opts.noEpistemicExit
         ? EXIT_CODES.CLEAN
         : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
       return { status: "uncertain", exitCode: code };
-    }
-    if (opts.verdictGateBlocked) {
-      const code = opts.noEpistemicExit
-        ? EXIT_CODES.CLEAN
-        : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
-      return { status: "blocked", exitCode: code };
     }
     if (opts.adjudicationVerdict === "confirmed") {
       // Check if truncated diff or unanimous context insufficient
@@ -84,12 +83,6 @@ export function computeStatusAndExitCode(opts: ComputeExitCodeOptions): {
       }
       return { status: "confirmed", exitCode: EXIT_CODES.CLEAN };
     }
-  }
-
-  // 6. Preset verdict gate (any-quorum blocking fields)
-  if (opts.verdictGateBlocked) {
-    const code = opts.noEpistemicExit ? EXIT_CODES.CLEAN : EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
-    return { status: "blocked", exitCode: code };
   }
 
   // 5. Epistemic review advisory

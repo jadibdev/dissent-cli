@@ -8,10 +8,12 @@ export interface InitOptions {
   yes?: boolean | undefined;
   force?: boolean | undefined;
   global?: boolean | undefined;
+  project?: boolean | undefined;
 }
 
 export interface InitDeps {
   cwd?: string | undefined;
+  homeDir?: string | undefined;
   env?: NodeJS.ProcessEnv | undefined;
   stdout?: ((msg: string) => void) | undefined;
   stderr?: ((msg: string) => void) | undefined;
@@ -31,10 +33,17 @@ export function runInit(options: InitOptions, deps: InitDeps = {}): InitResult {
   const writeErr = deps.stderr ?? ((m: string) => process.stderr.write(m));
   const isTTY = deps.isTTY ?? Boolean(process.stdin.isTTY);
 
-  // 1. Determine target path
+  if (options.global && options.project) {
+    const msg = "Error: Cannot pass both --global and --project to init.\n";
+    writeErr(msg);
+    return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, error: msg };
+  }
+
+  // 1. Determine target path (default to global user config unless --project is passed)
+  const useGlobal = !options.project;
   let targetPath: string;
-  if (options.global) {
-    const configDir = path.join(os.homedir(), ".config", "dissent");
+  if (useGlobal) {
+    const configDir = path.join(deps.homeDir ?? os.homedir(), ".config", "dissent");
     targetPath = path.join(configDir, "config.json");
   } else {
     targetPath = path.join(cwd, ".dissentrc.json");
@@ -63,12 +72,19 @@ export function runInit(options: InitOptions, deps: InitDeps = {}): InitResult {
     );
   }
 
-  // 4. Default configuration payload with verified free-tier default pool
-  const configContent = {
-    $schema:
-      "https://raw.githubusercontent.com/jadibdev/dissent-cli/main/schemas/dissentrc.schema.json",
-    models: [...DEFAULT_MODEL_POOL],
-  };
+  // 4. Default configuration payload: global includes models; project writes only $schema + non-sensitive keys
+  const configContent = useGlobal
+    ? {
+        $schema:
+          "https://raw.githubusercontent.com/jadibdev/dissent-cli/main/schemas/dissentrc.schema.json",
+        models: [...DEFAULT_MODEL_POOL],
+      }
+    : {
+        $schema:
+          "https://raw.githubusercontent.com/jadibdev/dissent-cli/main/schemas/dissentrc.schema.json",
+        format: "text",
+        failOn: "review-required",
+      };
 
   const serialized = JSON.stringify(configContent, null, 2) + "\n";
 

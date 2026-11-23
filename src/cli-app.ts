@@ -64,11 +64,15 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("--staged", "Review git staged changes (git diff --cached)")
     .option("--base <ref>", "Review diff against base branch/ref (git diff <base>...HEAD)")
     .option("--pr <number>", "Review GitHub PR diff (gh pr diff <number>)")
-    .option("-f, --files <files...>", "Attach additional files for context")
+    .option("-f, --files <path>", "Attach additional file for context (repeatable)", collectList)
     .option("--context-mode <mode>", "Context mode: changed-files | diff-only")
     .option("--check <cmd>", "Run deterministic verification check command in background")
-    .option("--evidence <paths...>", "Attach external evidence JSON files")
-    .option("-m, --models <models...>", "Explicit witness models (comma or space separated)")
+    .option("--evidence <path>", "Attach external evidence JSON file (repeatable)", collectList)
+    .option(
+      "-m, --models <model>",
+      "Explicit witness model (repeatable or comma-separated)",
+      collectList,
+    )
     .option("-p, --preset <name>", "Preset name (default: code-review)")
     .option("-s, --schema <schema>", "Custom JSON Schema file or inline JSON")
     .option(
@@ -93,7 +97,11 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("--max-diff-bytes <bytes>", "Maximum diff bytes before truncation", parsePositiveInt)
     .option("--max-context-bytes <bytes>", "Maximum context files bytes", parsePositiveInt)
     .option("--allow-truncate", "Allow proceeding with truncated diff without exit 2")
-    .option("--allow-secret-files <globs...>", "Allow specific secret/binary file globs")
+    .option(
+      "--allow-secret-files <glob>",
+      "Allow specific secret/binary file glob (repeatable)",
+      collectList,
+    )
     .option("--timeout <ms>", "Witness execution timeout in milliseconds", parsePositiveInt)
     .option("--max-retries <n>", "Maximum witness retries", parseNonNegativeInt)
     .option("--max-concurrency <n>", "Maximum concurrent witness calls", parsePositiveInt)
@@ -174,8 +182,12 @@ export function createCli(deps: CliDeps = {}): Command {
       (v) => parseInt(v, 10),
       30_000,
     )
-    .option("-f, --files <files...>", "Attach context files")
-    .option("-m, --models <models...>", "Explicit witness models")
+    .option("-f, --files <path>", "Attach context file (repeatable)", collectList)
+    .option(
+      "-m, --models <model>",
+      "Explicit witness model (repeatable or comma-separated)",
+      collectList,
+    )
     .option("-p, --preset <name>", "Preset name (default: ask-general)")
     .option("-s, --schema <schema>", "Custom schema")
     .option(
@@ -185,7 +197,11 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("--strict-coverage", "Require 100% field comparison coverage")
     .option("--option <choice>", "Custom architecture-decision option (repeatable)", collectList)
     .option("--format <format>", "Output format: text | json")
-    .option("--allow-secret-files <globs...>", "Allow specific secret/binary file globs")
+    .option(
+      "--allow-secret-files <glob>",
+      "Allow specific secret/binary file glob (repeatable)",
+      collectList,
+    )
     .option("--timeout <ms>", "Witness timeout in milliseconds", parsePositiveInt)
     .option("--max-retries <n>", "Maximum witness retries", parseNonNegativeInt)
     .option("--max-concurrency <n>", "Maximum concurrent witness calls", parsePositiveInt)
@@ -252,7 +268,8 @@ export function createCli(deps: CliDeps = {}): Command {
   program
     .command("adjudicate <ledger>")
     .description("Reconcile deterministic evidence and checks against a saved Dissent ledger")
-    .option("--evidence <paths...>", "Attach external evidence JSON files")
+    .option("--evidence <path>", "Attach external evidence JSON file (repeatable)", collectList)
+    .option("-p, --preset <name>", "Preset name for verdict gate evaluation on raw ledgers")
     .option("--check <cmd>", "Run local verification check command")
     .option("--check-cwd <path>", "Working directory for --check")
     .option("--require-offline-receipt", "Require offline-verification-v1 receipts")
@@ -264,6 +281,7 @@ export function createCli(deps: CliDeps = {}): Command {
     .action(async (ledger, cmdOpts) => {
       const adjudicateOpts: AdjudicateOptions = {
         ledgerPath: ledger,
+        preset: cmdOpts.preset,
         evidence: cmdOpts.evidence,
         check: cmdOpts.check,
         checkCwd: cmdOpts.checkCwd,
@@ -283,13 +301,15 @@ export function createCli(deps: CliDeps = {}): Command {
     .description("Initialize .dissentrc.json configuration file")
     .option("-y, --yes", "Accept default values non-interactively", false)
     .option("-f, --force", "Overwrite existing configuration file", false)
-    .option("-g, --global", "Write to global user configuration directory", false)
+    .option("-g, --global", "Write to global user configuration directory (default)", false)
+    .option("--project", "Write project-local .dissentrc.json (non-sensitive keys only)", false)
     .action((cmdOpts) => {
       const res = runInit(
         {
           yes: cmdOpts.yes,
           force: cmdOpts.force,
           global: cmdOpts.global,
+          project: cmdOpts.project,
         },
         deps,
       );
@@ -311,8 +331,8 @@ export function createCli(deps: CliDeps = {}): Command {
   program
     .command("mcp")
     .description("Start Model Context Protocol (MCP) stdio server")
-    .option("--workspace <dirs...>", "Allowed workspace root directories")
-    .option("--allow-check <cmds...>", "Allowed check commands")
+    .option("--workspace <dir>", "Allowed workspace root directory (repeatable)", collectList)
+    .option("--allow-check <cmd>", "Allowed check command (repeatable)", collectList)
     .option("--timeout <ms>", "Request timeout in milliseconds", parsePositiveInt)
     .action(async (cmdOpts) => {
       await startMcpStdioServer({

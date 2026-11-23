@@ -69,7 +69,7 @@ jobs:
 
       - name: Pack tarball and verify isolated install
         run: |
-          TARBALL="$(npm pack --quiet)"
+          TARBALL="$(npm pack --quiet | tail -n 1 | tr -d '\r')"
           TARBALL_ABS="$PWD/$TARBALL"
           WORKDIR="$(mktemp -d)"
           trap 'rm -rf "$WORKDIR" "$TARBALL_ABS"' EXIT

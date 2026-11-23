@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -406,6 +406,187 @@ describe("Stage 4: real spawned dist/cli.js E2E, fixture replay, MCP stdio & sec
       expect(alive).toBe(false);
     }
   });
+
+  it.runIf(process.platform !== "win32")(
+    "handles real SIGINT (130) and SIGTERM (143) on POSIX with partial JSON envelope and cleans grandchildren",
+    async () => {
+      const repoDir = trackDir(
+        makeTempGitRepo({
+          "app.ts": { before: "export const a = 1;\n", after: "export const a = 2;\n" },
+        }),
+      );
+      const fixtureDir = trackDir(fs.mkdtempSync(path.join(os.tmpdir(), "dissent-signals-")));
+      const slowFix = path.join(fixtureDir, "slow.json");
+      fs.writeFileSync(
+        slowFix,
+        JSON.stringify({ delayMs: 15_000, defaultPayload: CLEAN_CODE_REVIEW }),
+      );
+
+      const spawnAndSignal = (opts: {
+        args: string[];
+        env: Record<string, string>;
+        readyFile: string;
+        readyPattern: RegExp;
+        signal: "SIGINT" | "SIGTERM";
+      }) =>
+        new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string }>(
+          (resolve, reject) => {
+            const child = spawn(
+              process.execPath,
+              ["--import", FIXTURE_LOADER_URL, DIST_CLI, ...opts.args],
+              {
+                cwd: repoDir,
+                env: { ...process.env, ...opts.env },
+                stdio: ["ignore", "pipe", "pipe"],
+              },
+            );
+            let stdout = "";
+            let stderr = "";
+            let sent = false;
+            child.stdout.on("data", (chunk: Buffer) => {
+              stdout += chunk.toString("utf8");
+            });
+            child.stderr.on("data", (chunk: Buffer) => {
+              stderr += chunk.toString("utf8");
+            });
+
+            const deadline = setTimeout(() => {
+              clearInterval(poller);
+              child.kill("SIGKILL");
+              reject(new Error(`Timed out waiting for ${opts.readyFile}; stderr=${stderr}`));
+            }, 20_000);
+
+            const poller = setInterval(() => {
+              if (sent || !fs.existsSync(opts.readyFile)) return;
+              const content = fs.readFileSync(opts.readyFile, "utf8");
+              if (opts.readyPattern.test(content)) {
+                sent = true;
+                clearInterval(poller);
+                child.kill(opts.signal);
+              }
+            }, 25);
+
+            child.on("error", (err) => {
+              clearInterval(poller);
+              clearTimeout(deadline);
+              reject(err);
+            });
+            child.on("close", (code, sig) => {
+              clearInterval(poller);
+              clearTimeout(deadline);
+              resolve({ code, signal: sig, stdout });
+            });
+          },
+        );
+
+      const assertSinglePartialEnvelope = (stdout: string, expectedExitCode: number) => {
+        const trimmed = stdout.trim();
+        expect(trimmed.startsWith("{") && trimmed.endsWith("}")).toBe(true);
+        const parsed = JSON.parse(trimmed);
+        expect(parsed.protocol).toBe("dissent-cli/1");
+        expect(parsed.exitCode).toBe(expectedExitCode);
+        expect(parsed.status).toBe("interrupted");
+      };
+
+      // 1. Slow fixture fetch + SIGINT -> exit 130 + single partial JSON envelope
+      const capInt = path.join(fixtureDir, "cap-int.jsonl");
+      const resInt = await spawnAndSignal({
+        args: [
+          "review",
+          "--models",
+          "openai/gpt-4o-mini,google/gemini-2.5-flash",
+          "--format",
+          "json",
+        ],
+        env: {
+          AI_GATEWAY_API_KEY: "test-gw-sigint",
+          DISSENT_CLI_FIXTURES: slowFix,
+          DISSENT_CAPTURE_REQUESTS: capInt,
+        },
+        readyFile: capInt,
+        readyPattern: /\n/,
+        signal: "SIGINT",
+      });
+      expect(resInt.signal).toBeNull();
+      expect(resInt.code).toBe(130);
+      assertSinglePartialEnvelope(resInt.stdout, 130);
+
+      // 2. Slow fixture fetch + SIGTERM -> exit 143 + single partial JSON envelope
+      const capTerm = path.join(fixtureDir, "cap-term.jsonl");
+      const resTerm = await spawnAndSignal({
+        args: [
+          "review",
+          "--models",
+          "openai/gpt-4o-mini,google/gemini-2.5-flash",
+          "--format",
+          "json",
+        ],
+        env: {
+          AI_GATEWAY_API_KEY: "test-gw-sigterm",
+          DISSENT_CLI_FIXTURES: slowFix,
+          DISSENT_CAPTURE_REQUESTS: capTerm,
+        },
+        readyFile: capTerm,
+        readyPattern: /\n/,
+        signal: "SIGTERM",
+      });
+      expect(resTerm.signal).toBeNull();
+      expect(resTerm.code).toBe(143);
+      assertSinglePartialEnvelope(resTerm.stdout, 143);
+
+      // 3. Running --check with grandchild process + SIGTERM -> exit 143, partial JSON envelope, grandchild killed
+      const pidFile = path.join(fixtureDir, "grandchild.pid");
+      const helperJs = path.join(fixtureDir, "spawn-signal-child.cjs");
+      fs.writeFileSync(
+        helperJs,
+        [
+          'const fs = require("fs");',
+          'const { spawn } = require("child_process");',
+          'const c = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });',
+          'fs.writeFileSync(process.argv[2], String(c.pid) + "\\n");',
+          "setInterval(() => {}, 1000);",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const resCheckTerm = await spawnAndSignal({
+        args: [
+          "review",
+          "--models",
+          "openai/gpt-4o-mini,google/gemini-2.5-flash",
+          "--check",
+          `node "${helperJs}" "${pidFile}"`,
+          "--format",
+          "json",
+        ],
+        env: {
+          AI_GATEWAY_API_KEY: "test-gw-sigterm-check",
+          DISSENT_CLI_FIXTURES: slowFix,
+        },
+        readyFile: pidFile,
+        readyPattern: /^\d+\n$/,
+        signal: "SIGTERM",
+      });
+      expect(resCheckTerm.signal).toBeNull();
+      expect(resCheckTerm.code).toBe(143);
+      assertSinglePartialEnvelope(resCheckTerm.stdout, 143);
+
+      const grandchildPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+      expect(Number.isFinite(grandchildPid)).toBe(true);
+      let alive = true;
+      for (let i = 0; i < 20; i++) {
+        try {
+          process.kill(grandchildPid, 0);
+        } catch {
+          alive = false;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(alive).toBe(false);
+    },
+    45_000,
+  );
 
   it("serves valid JSON-RPC over real stdio transport via spawned dist/cli.js mcp", async () => {
     const parent = trackDir(fs.mkdtempSync(path.join(os.tmpdir(), "dissent-mcp-stdio-")));

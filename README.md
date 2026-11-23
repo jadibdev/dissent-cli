@@ -46,5 +46,11 @@ Precedence: `1` (argument/config/safety error) -> `130` (`SIGINT`/`SIGTERM`) -> 
 
 - **Untrusted repository configs:** Global config (`~/.config/dissent/config.json`) is trusted. A repository-local `.dissentrc.json` (detected via `git rev-parse --show-toplevel` with path-separator containment) is **untrusted by default**: sensitive keys (`models`, `compare`, `schema`, `preset`, `ignorePatterns`, `checks`, `cmd`, `baseURL`) are blocked and logged under `configOverrides` unless `--trust-repo-config` is explicitly passed.
 - **Direct vs. Gateway routing:** Routes default to Vercel AI Gateway (`AI_GATEWAY_API_KEY`). Direct routing (`direct:<provider>/<modelId>`) never falls back silently between keys; local OpenAI-compatible endpoints use `OLLAMA_API_KEY`, `VLLM_API_KEY`, and `OPENAI_COMPATIBLE_API_KEY`.
-- **Secrets & binary deny list:** `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_*`, `.npmrc`, `.netrc`, `credentials*`, and binary files are stripped before reading/sending prompts (`blockedFiles` in JSON output) unless matched by `--allow-secret-files`.
-- **Child check env scrubbing:** `--check` runs with an allowlisted environment (`PATH`, `HOME`, `TMPDIR`, `CI=1`, `NODE_ENV`, toolchain vars) so API keys and tokens are not exposed to checked scripts.
+- **Secrets & binary deny list:** `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` (with optional extensions), `.npmrc`, `.netrc`, `credentials*`, `secrets*`, `.dockercfg`, and binary files are stripped before reading/sending prompts (`blockedFiles` in JSON output) unless matched by `--allow-secret-files`.
+- **Child check env scrubbing:** `--check` runs with a minimal allowlisted environment (`PATH`, `HOME`, `TMPDIR`, `CI=1`, `NODE_ENV`) so API keys and tokens are not exposed to checked scripts.
+
+## Limits
+
+- **Path-only secret filtering:** The secrets filter inspects file paths and binary signatures, not secret patterns inside source file contents.
+- **Prompt injection from reviewed diffs:** Untrusted diffs and context files are passed to model witnesses as text; adversarial comments or strings in a diff can attempt to influence witness outputs.
+- **Single-witness blocking (`any` quorum):** In gating presets (`code-review`, `security-audit`), any single answered witness flagging a blocking condition triggers exit `2` (`blocked`), so noisy or cheap models can produce false-positive blocks.

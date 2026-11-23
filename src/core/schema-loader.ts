@@ -247,11 +247,15 @@ export function loadAndNormalizeSchema(
 
   const rawSchema = parsed as Record<string, unknown>;
 
-  if (rawSchema["type"] && rawSchema["type"] !== "object") {
+  if (rawSchema["type"] !== undefined && rawSchema["type"] !== "object") {
     throw new Error(`Schema root 'type' must be 'object', got '${String(rawSchema["type"])}'.`);
   }
 
-  if (!rawSchema["properties"] && !rawSchema["type"]) {
+  if (
+    !rawSchema["properties"] ||
+    typeof rawSchema["properties"] !== "object" ||
+    Array.isArray(rawSchema["properties"])
+  ) {
     throw new Error("Schema root missing 'properties' object.");
   }
 
@@ -295,5 +299,70 @@ export function loadAndNormalizeSchema(
     normalizedSchema,
     aiSchema,
     warnings,
+  };
+}
+
+export interface SchemaPreflightResult {
+  fields: number;
+  compared: number;
+  notComparedByPolicy: number;
+  unsupported: number;
+  ratio: number;
+  byReason: Record<string, number>;
+  unsupportedPaths: string[];
+  coverageLow: boolean;
+  schemaHash: string;
+}
+
+function makePreflightStubModel(modelId: string): import("ai").LanguageModel {
+  return {
+    specificationVersion: "v4",
+    provider: "preflight",
+    modelId,
+    supportedUrls: {},
+    doGenerate: async () => {
+      throw new Error("preflight-stub");
+    },
+    doStream: async () => {
+      throw new Error("preflight-stub");
+    },
+  } as unknown as import("ai").LanguageModel;
+}
+
+export async function preflightSchemaAndPlan(params: {
+  aiSchema: import("ai").FlexibleSchema<unknown>;
+  compare?: import("dissent").CompareOverrides<unknown> | undefined;
+  strictCoverage?: boolean | undefined;
+}): Promise<SchemaPreflightResult> {
+  const { corroborate } = await import("dissent");
+  const ledger = await corroborate({
+    witnesses: {
+      "preflight-a": makePreflightStubModel("dummy-a"),
+      "preflight-b": makePreflightStubModel("dummy-b"),
+    },
+    schema: params.aiSchema,
+    ...(params.compare !== undefined ? { compare: params.compare } : {}),
+    ...(params.strictCoverage !== undefined ? { strictCoverage: params.strictCoverage } : {}),
+    maxRetries: 0,
+    maxConcurrency: 2,
+    prompt: "preflight",
+  });
+
+  const unsupportedPaths = ledger.findings
+    .filter((f) => f.code === "unsupported-schema" && f.path)
+    .map((f) => f.path!);
+
+  const hasCoverageLowFinding = ledger.findings.some((f) => f.code === "coverage-low");
+  return {
+    fields: ledger.coverage.fields,
+    compared: ledger.coverage.compared,
+    notComparedByPolicy: ledger.coverage.notComparedByPolicy,
+    unsupported: ledger.coverage.unsupported,
+    ratio: ledger.coverage.ratio,
+    byReason: { ...ledger.coverage.byReason },
+    unsupportedPaths,
+    coverageLow:
+      ledger.coverage.unsupported > 0 || hasCoverageLowFinding || ledger.coverage.ratio < 1,
+    schemaHash: ledger.question.schemaHash,
   };
 }

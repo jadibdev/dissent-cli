@@ -281,3 +281,28 @@ export async function createWitnessModels(
 
   return out;
 }
+
+export function getRouteKeyPresence(
+  routes: ParsedWitnessRoute[],
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, boolean> {
+  const presence: Record<string, boolean> = {};
+  for (const route of routes) {
+    if (route.scheme === "gateway") {
+      presence["AI_GATEWAY_API_KEY"] = Boolean(env["AI_GATEWAY_API_KEY"]);
+    } else if (route.provider === "openai") {
+      presence["OPENAI_API_KEY"] = Boolean(env["OPENAI_API_KEY"]);
+    } else if (route.provider === "anthropic") {
+      presence["ANTHROPIC_API_KEY"] = Boolean(env["ANTHROPIC_API_KEY"]);
+    } else if (route.provider === "google") {
+      presence["GOOGLE_GENERATIVE_AI_API_KEY"] = Boolean(env["GOOGLE_GENERATIVE_AI_API_KEY"]);
+    } else if (route.provider === "ollama") {
+      presence["OLLAMA_API_KEY"] = Boolean(env["OLLAMA_API_KEY"]);
+    } else if (route.provider === "vllm") {
+      presence["VLLM_API_KEY"] = Boolean(env["VLLM_API_KEY"]);
+    } else if (route.provider === "openai-compatible") {
+      presence["OPENAI_COMPATIBLE_API_KEY"] = Boolean(env["OPENAI_COMPATIBLE_API_KEY"]);
+    }
+  }
+  return presence;
+}

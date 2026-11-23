@@ -25,14 +25,30 @@ import {
   type ResolvedPreset,
   type PresetGateRule,
 } from "./presets.js";
-import { loadAndNormalizeSchema, type LoadedSchemaResult } from "./schema-loader.js";
+import {
+  loadAndNormalizeSchema,
+  preflightSchemaAndPlan,
+  type LoadedSchemaResult,
+  type SchemaPreflightResult,
+} from "./schema-loader.js";
 import {
   resolveWitnessRoutes,
   createWitnessModels,
   resolveAuthorExclusions,
+  getRouteKeyPresence,
   type ModelResolverDeps,
   type ParsedWitnessRoute,
 } from "./models.js";
+import {
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  estimateInputTokensPerWitness,
+  fetchGatewayPricingCached,
+  estimateRunCost,
+  computeActualCost,
+  PRICING_TABLE_DATE,
+  type CostEstimate,
+  type ModelPricingEntry,
+} from "./pricing.js";
 import {
   runCheckCommand,
   parseCheckEnvEntries,
@@ -108,6 +124,8 @@ export interface ReviewOptions {
   maxRetries?: number | undefined;
   maxConcurrency?: number | undefined;
   maxOutputTokens?: number | undefined;
+  maxInputTokens?: number | undefined;
+  maxCost?: number | undefined;
   dryRun?: boolean | undefined;
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
@@ -137,6 +155,8 @@ export interface AskOptions {
   maxRetries?: number | undefined;
   maxConcurrency?: number | undefined;
   maxOutputTokens?: number | undefined;
+  maxInputTokens?: number | undefined;
+  maxCost?: number | undefined;
   dryRun?: boolean | undefined;
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
@@ -181,9 +201,13 @@ export interface CliEnvelope {
         templateHash: string;
         schemaHash?: string | undefined;
         instructionsHash?: string | undefined;
+        options?: string[] | undefined;
       }
     | undefined;
   gate?: GateEnvelopeResult | null | undefined;
+  coverage?: SchemaPreflightResult | undefined;
+  estimate?: CostEstimate | undefined;
+  actualCostUsd?: number | null | undefined;
   diff?: LoadedDiffResult["meta"] | undefined;
   contextFiles?: string[] | undefined;
   contextBytes?: number | undefined;
@@ -240,7 +264,9 @@ export interface PipelinePolicy {
   timeoutMs: number;
   maxRetries: number;
   maxConcurrency: number;
-  maxOutputTokens: number | undefined;
+  maxOutputTokens: number;
+  maxInputTokens: number | undefined;
+  maxCost: number | undefined;
   escalateOnReview: boolean;
   quiet: boolean;
   allowTruncate: boolean;
@@ -272,7 +298,13 @@ export type ResolvedInputState =
       envelopeDiffSha: string;
       isEnvelope: boolean;
       envelopePreset:
-        | { id: string; version: number; templateHash: string; schemaHash?: string }
+        | {
+            id: string;
+            version: number;
+            templateHash: string;
+            schemaHash?: string | undefined;
+            options?: string[] | undefined;
+          }
         | undefined;
       hadExplicitNullGate: boolean;
       adjudicateOpts: AdjudicateOptions;
@@ -287,6 +319,7 @@ export interface SchemaPresetState {
         templateHash: string;
         schemaHash?: string | undefined;
         instructionsHash?: string | undefined;
+        options?: string[] | undefined;
       }
     | undefined;
   aiSchema: LoadedSchemaResult["aiSchema"] | undefined;
@@ -305,6 +338,9 @@ export interface RoutesState {
 
 export interface BudgetState {
   shortCircuit?: HandlerResult | undefined;
+  coverage?: SchemaPreflightResult | undefined;
+  estimate?: CostEstimate | undefined;
+  livePricing?: Record<string, ModelPricingEntry> | undefined;
 }
 
 export interface PromptState {
@@ -457,7 +493,10 @@ export function resolvePolicy(
         timeoutMs: rev.timeout ?? rev.repoConfig?.timeout ?? 180_000,
         maxRetries: rev.maxRetries ?? rev.repoConfig?.maxRetries ?? 0,
         maxConcurrency: rev.maxConcurrency ?? rev.repoConfig?.maxConcurrency ?? 4,
-        maxOutputTokens: rev.maxOutputTokens ?? rev.repoConfig?.maxOutputTokens,
+        maxOutputTokens:
+          rev.maxOutputTokens ?? rev.repoConfig?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        maxInputTokens: rev.maxInputTokens,
+        maxCost: rev.maxCost,
         escalateOnReview: true,
         quiet: Boolean(rev.quiet),
         allowTruncate: Boolean(rev.allowTruncate),
@@ -515,7 +554,10 @@ export function resolvePolicy(
         timeoutMs: ask.timeout ?? ask.repoConfig?.timeout ?? 180_000,
         maxRetries: ask.maxRetries ?? ask.repoConfig?.maxRetries ?? 0,
         maxConcurrency: ask.maxConcurrency ?? ask.repoConfig?.maxConcurrency ?? 4,
-        maxOutputTokens: ask.maxOutputTokens ?? ask.repoConfig?.maxOutputTokens,
+        maxOutputTokens:
+          ask.maxOutputTokens ?? ask.repoConfig?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        maxInputTokens: ask.maxInputTokens,
+        maxCost: ask.maxCost,
         escalateOnReview: false,
         quiet: Boolean(ask.quiet),
         allowTruncate: false,
@@ -556,7 +598,9 @@ export function resolvePolicy(
       timeoutMs: 180_000,
       maxRetries: 0,
       maxConcurrency: 4,
-      maxOutputTokens: undefined,
+      maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+      maxInputTokens: undefined,
+      maxCost: undefined,
       escalateOnReview: adj.escalateOnReview ?? true,
       quiet: Boolean(adj.quiet),
       allowTruncate: false,
@@ -911,7 +955,7 @@ export async function resolveInput(
     }
 
     let cmdContext = "";
-    if (ask.cmd) {
+    if (ask.cmd && !policy.dryRun) {
       if (!policy.quiet) {
         runtime.writeErr(`[cmd] Running host command for context: ${ask.cmd}\n`);
       }
@@ -1016,7 +1060,13 @@ export async function resolveInput(
   let envelopeDiffSha = "";
   let isEnvelope = false;
   let envelopePreset:
-    | { id: string; version: number; templateHash: string; schemaHash?: string }
+    | {
+        id: string;
+        version: number;
+        templateHash: string;
+        schemaHash?: string | undefined;
+        options?: string[] | undefined;
+      }
     | undefined;
   let hadExplicitNullGate = false;
   try {
@@ -1028,7 +1078,13 @@ export async function resolveInput(
       const diffMeta = parsed["diff"] as { sha256?: string } | undefined;
       envelopeDiffSha = diffMeta?.sha256 ?? "";
       envelopePreset = parsed["preset"] as
-        | { id: string; version: number; templateHash: string; schemaHash?: string }
+        | {
+            id: string;
+            version: number;
+            templateHash: string;
+            schemaHash?: string | undefined;
+            options?: string[] | undefined;
+          }
         | undefined;
       hadExplicitNullGate = parsed["gate"] === null;
     } else {
@@ -1072,7 +1128,13 @@ export function resolveSchemaPresetForAdjudication(
   input: {
     isEnvelope: boolean;
     envelopePreset:
-      | { id: string; version: number; templateHash: string; schemaHash?: string }
+      | {
+          id: string;
+          version: number;
+          templateHash: string;
+          schemaHash?: string | undefined;
+          options?: string[] | undefined;
+        }
       | undefined;
     hadExplicitNullGate: boolean;
     presetFlag?: string | undefined;
@@ -1090,7 +1152,9 @@ export function resolveSchemaPresetForAdjudication(
           ? `${input.envelopePreset.id}@${input.envelopePreset.version}`
           : input.envelopePreset.id;
       try {
-        resolvedPreset = resolvePreset(presetSpec);
+        resolvedPreset = resolvePreset(presetSpec, {
+          customOptions: input.envelopePreset.options,
+        });
       } catch (err) {
         return fail(
           runtime,
@@ -1255,6 +1319,7 @@ export function resolveSchemaPreset(
             templateHash: resolvedPreset.templateHash,
             schemaHash: resolvedPreset.schemaHash,
             instructionsHash: resolvedPreset.instructionsHash,
+            ...(resolvedPreset.options ? { options: resolvedPreset.options } : {}),
           },
       aiSchema: schemaRes.aiSchema,
       compare: customSchemaInput ? (opts.repoConfig?.compare ?? {}) : resolvedPreset.compare,
@@ -1355,57 +1420,201 @@ export function resolveRoutes(
   };
 }
 
-export function preflightBudget(
+export async function preflightBudget(
   input: ResolvedInputState,
   schemaState: SchemaPresetState,
   routesState: RoutesState,
+  promptState: PromptState,
   policy: PipelinePolicy,
   runtime: PipelineRuntime,
-): StageResult<BudgetState> {
-  if (input.kind === "review" && policy.dryRun) {
+): Promise<StageResult<BudgetState>> {
+  if (input.kind === "adjudicate") {
+    return { ok: true, value: {} };
+  }
+
+  let coverage: SchemaPreflightResult | undefined;
+  if (schemaState.aiSchema) {
+    try {
+      coverage = await preflightSchemaAndPlan({
+        aiSchema: schemaState.aiSchema,
+        compare: schemaState.compare as Parameters<typeof preflightSchemaAndPlan>[0]["compare"],
+        strictCoverage: schemaState.strictCoverage,
+      });
+    } catch (err) {
+      return fail(
+        runtime,
+        `Error preflighting schema coverage: ${err instanceof Error ? err.message : String(err)}\n`,
+        "Schema coverage preflight error",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "schema-invalid",
+      );
+    }
+
+    if (schemaState.strictCoverage && coverage.coverageLow) {
+      const detail =
+        coverage.unsupportedPaths.length > 0
+          ? ` unsupported paths: ${coverage.unsupportedPaths.join(", ")}`
+          : ` ratio=${coverage.ratio}`;
+      return fail(
+        runtime,
+        `Error: Schema coverage preflight failed under --strict-coverage (${coverage.unsupported} unsupported field(s);${detail}).\n`,
+        "Strict coverage preflight failed",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "strict-coverage",
+      );
+    }
+
+    if (schemaState.customSchemaInput && coverage.unsupported > 0 && !policy.quiet) {
+      runtime.writeErr(
+        `[schema] Warning: ${coverage.unsupported} field(s) are not compared by Dissent (${coverage.unsupportedPaths.join(", ") || "unsupported constructs"}).\n`,
+      );
+    }
+  }
+
+  const perWitnessInputTokens = estimateInputTokensPerWitness(
+    promptState.prompt,
+    promptState.instructions,
+  );
+  if (policy.maxInputTokens !== undefined && perWitnessInputTokens > policy.maxInputTokens) {
+    return fail(
+      runtime,
+      `Error: Estimated input tokens per witness (${perWitnessInputTokens}) exceeds --max-input-tokens limit (${policy.maxInputTokens}).\n`,
+      "Input token budget exceeded",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "budget",
+    );
+  }
+
+  const routeStrings = routesState.parsedRoutes.map((r) => `${r.scheme}:${r.route}`);
+  let livePricing: Record<string, ModelPricingEntry> | undefined;
+  let estimate = estimateRunCost({
+    routes: routeStrings,
+    estimatedInputTokensPerWitness: perWitnessInputTokens,
+    maxOutputTokensPerWitness: policy.maxOutputTokens,
+  });
+
+  if (
+    !policy.dryRun &&
+    policy.maxCost !== undefined &&
+    estimate.unknownModels.length > 0 &&
+    !runtime.deps.customCorroborate
+  ) {
+    const gwKey =
+      (runtime.deps.env ?? process.env)["AI_GATEWAY_API_KEY"] ?? process.env["AI_GATEWAY_API_KEY"];
+    if (gwKey) {
+      try {
+        livePricing = await fetchGatewayPricingCached(gwKey);
+        estimate = estimateRunCost({
+          routes: routeStrings,
+          estimatedInputTokensPerWitness: perWitnessInputTokens,
+          maxOutputTokensPerWitness: policy.maxOutputTokens,
+          livePricing,
+        });
+      } catch {
+        // Live gateway pricing fallback is best-effort; unknownModels still fails --max-cost cleanly below.
+      }
+    }
+  }
+
+  if (estimate.pricingStale && estimate.pricingSource !== "gateway" && !policy.quiet) {
+    runtime.writeErr(
+      `[pricing] Warning: Offline pricing reference table (${PRICING_TABLE_DATE}) is older than 60 days.\n`,
+    );
+  }
+
+  if (policy.maxCost !== undefined) {
+    if (estimate.maxEstimatedUsd === null) {
+      return fail(
+        runtime,
+        `Error: Cannot enforce --max-cost ($${policy.maxCost}): pricing is unknown for model(s): ${estimate.unknownModels.join(", ")}.\n`,
+        "Unknown model pricing for cost budget",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "budget",
+      );
+    }
+    if (estimate.maxEstimatedUsd > policy.maxCost) {
+      return fail(
+        runtime,
+        `Error: Worst-case estimated cost ($${estimate.maxEstimatedUsd.toFixed(6)}) exceeds --max-cost limit ($${policy.maxCost}).\n`,
+        "Cost budget exceeded",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "budget",
+      );
+    }
+  }
+
+  if (policy.dryRun) {
     const resolvedPreset = schemaState.resolvedPreset!;
-    const dryRunOutput = {
-      dryRun: true,
-      routes: routesState.parsedRoutes,
-      contextFiles: input.contextRes.contextFiles,
-      contextBytes: input.contextRes.contextBytes,
-      diff: input.diffRes.meta,
-      blockedFiles: input.allBlocked,
-      preset: { id: resolvedPreset.id, version: resolvedPreset.version },
-      strictCoverage: schemaState.strictCoverage,
-      maxOutputTokens: policy.maxOutputTokens,
-      configOverrides: policy.configOverrides,
-    };
+    const keyPresence = getRouteKeyPresence(
+      routesState.parsedRoutes,
+      runtime.deps.env ?? process.env,
+    );
+    const mergedOmitted =
+      input.kind === "review"
+        ? Array.from(
+            new Set([...input.diffRes.meta.omittedFiles, ...input.contextRes.omittedFiles]),
+          )
+        : input.contextRes.omittedFiles;
+
+    const dryRunOutput =
+      input.kind === "review"
+        ? {
+            dryRun: true,
+            routes: routesState.parsedRoutes,
+            keyPresence,
+            contextFiles: input.contextRes.contextFiles,
+            contextBytes: input.contextRes.contextBytes,
+            diff: { ...input.diffRes.meta, omittedFiles: mergedOmitted },
+            blockedFiles: input.allBlocked,
+            omittedFiles: mergedOmitted,
+            unavailableContextFiles: input.contextRes.unavailableContextFiles,
+            preset: {
+              id: resolvedPreset.id,
+              version: resolvedPreset.version,
+              ...(resolvedPreset.options ? { options: resolvedPreset.options } : {}),
+            },
+            gate: schemaState.gateRule,
+            coverage,
+            estimate,
+            strictCoverage: schemaState.strictCoverage,
+            maxOutputTokens: policy.maxOutputTokens,
+            configOverrides: policy.configOverrides,
+          }
+        : {
+            dryRun: true,
+            routes: routesState.parsedRoutes,
+            keyPresence,
+            contextFiles: input.contextRes.contextFiles,
+            contextBytes: input.contextRes.contextBytes,
+            blockedFiles: input.contextRes.blockedFiles,
+            omittedFiles: mergedOmitted,
+            preset: {
+              id: resolvedPreset.id,
+              version: resolvedPreset.version,
+              ...(resolvedPreset.options ? { options: resolvedPreset.options } : {}),
+            },
+            gate: schemaState.gateRule,
+            coverage,
+            estimate,
+            strictCoverage: schemaState.strictCoverage,
+            maxOutputTokens: policy.maxOutputTokens,
+            wouldRunCmd: input.askOpts.cmd ?? null,
+            configOverrides: policy.configOverrides,
+          };
     const rendered = JSON.stringify(dryRunOutput, null, 2);
     runtime.writeOut(rendered + "\n");
     return {
       ok: true,
       value: {
+        coverage,
+        estimate,
+        livePricing,
         shortCircuit: { exitCode: EXIT_CODES.CLEAN, output: rendered },
       },
     };
   }
 
-  if (input.kind === "ask" && policy.dryRun) {
-    const resolvedPreset = schemaState.resolvedPreset!;
-    const dryRunOutput = {
-      dryRun: true,
-      routes: routesState.parsedRoutes,
-      contextFiles: input.contextRes.contextFiles,
-      contextBytes: input.contextRes.contextBytes,
-      preset: { id: resolvedPreset.id, version: resolvedPreset.version },
-    };
-    const rendered = JSON.stringify(dryRunOutput, null, 2);
-    runtime.writeOut(rendered + "\n");
-    return {
-      ok: true,
-      value: {
-        shortCircuit: { exitCode: EXIT_CODES.CLEAN, output: rendered },
-      },
-    };
-  }
-
-  return { ok: true, value: {} };
+  return { ok: true, value: { coverage, estimate, livePricing } };
 }
 
 function mintFenceNonce(payloads: string[]): string {
@@ -2046,10 +2255,23 @@ export function serialize(
   adjudicateState: AdjudicateStageState,
   policy: PipelinePolicy,
   runtime: PipelineRuntime,
+  budgetState: BudgetState = {},
+  routesState?: RoutesState,
 ): HandlerResult {
   const { ledger } = dispatchState;
   const { adjudicationResult, evidenceList } = adjudicateState;
   const { gateEnvelope } = analyzeState;
+  const labelToRoute: Record<string, string> = {};
+  if (routesState) {
+    for (const r of routesState.parsedRoutes) {
+      labelToRoute[r.label] = `${r.scheme}:${r.route}`;
+    }
+  }
+  const actualCostUsd = computeActualCost(
+    ledger.usage.perWitness,
+    labelToRoute,
+    budgetState.livePricing,
+  );
 
   if (input.kind === "review") {
     const { status, exitCode } = computeStatusAndExitCode({
@@ -2076,6 +2298,9 @@ export function serialize(
       blind: true,
       preset: schemaState.presetMeta,
       gate: gateEnvelope,
+      coverage: budgetState.coverage,
+      estimate: budgetState.estimate,
+      actualCostUsd,
       diff: { ...input.diffRes.meta, omittedFiles: mergedOmitted },
       contextFiles: input.contextRes.contextFiles,
       contextBytes: input.contextRes.contextBytes,
@@ -2143,13 +2368,17 @@ export function serialize(
       status,
       gating: false,
       blind: false,
-      preset: {
+      preset: schemaState.presetMeta ?? {
         id: resolvedPreset.id,
         version: resolvedPreset.version,
         templateHash: resolvedPreset.templateHash,
         schemaHash: resolvedPreset.schemaHash,
         instructionsHash: resolvedPreset.instructionsHash,
+        ...(resolvedPreset.options ? { options: resolvedPreset.options } : {}),
       },
+      coverage: budgetState.coverage,
+      estimate: budgetState.estimate,
+      actualCostUsd,
       contextFiles: input.contextRes.contextFiles,
       contextBytes: input.contextRes.contextBytes,
       blockedFiles: input.contextRes.blockedFiles,
@@ -2235,17 +2464,18 @@ export async function runPipeline(
   const routesRes = resolveRoutes(inputRes.value, runtime);
   if (!routesRes.ok) return routesRes.failure;
 
-  const budgetRes = preflightBudget(
+  const promptState = buildPrompt(inputRes.value, schemaRes.value);
+
+  const budgetRes = await preflightBudget(
     inputRes.value,
     schemaRes.value,
     routesRes.value,
+    promptState,
     policy,
     runtime,
   );
   if (!budgetRes.ok) return budgetRes.failure;
   if (budgetRes.value.shortCircuit) return budgetRes.value.shortCircuit;
-
-  const promptState = buildPrompt(inputRes.value, schemaRes.value);
 
   const dispatchRes = await dispatch(
     inputRes.value,
@@ -2285,16 +2515,36 @@ export async function runPipeline(
     adjRes.value,
     policy,
     runtime,
+    budgetRes.value,
+    routesRes.value,
   );
 }
 
 export interface StoredRunAdjudicationInput {
   ledger: Ledger<unknown, string>;
+  gating?: boolean | undefined;
+  target?: "working-tree" | "staged" | "base" | "pr" | "patch" | undefined;
+  base?: string | undefined;
+  head?: string | undefined;
+  prNumber?: string | undefined;
+  rawPatchText?: string | undefined;
   diffSha?: string | undefined;
-  preset?: { id: string; version: number; schemaHash?: string | undefined } | undefined;
+  preset?:
+    | {
+        id: string;
+        version: number;
+        schemaHash?: string | undefined;
+        options?: string[] | undefined;
+      }
+    | undefined;
   repoPath: string;
   evidence?: Evidence[] | undefined;
+  allowClientEvidence?: boolean | undefined;
   check?: string | undefined;
+  checkCwd?: string | undefined;
+  checkTimeout?: number | undefined;
+  checkEnv?: string[] | undefined;
+  checkEnvInherit?: boolean | undefined;
   escalateOnReview?: boolean | undefined;
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
@@ -2316,25 +2566,112 @@ export type StoredRunAdjudicationResult =
 
 /**
  * Shared adjudication core used by MCP `dissent_adjudicate` so gate re-evaluation,
- * `schemaHash` verification, evidence validation, and exit-code computation never drift from CLI.
+ * `schemaHash` verification, diff binding, isolated check execution, and exit-code computation
+ * never drift from CLI.
  */
 export async function adjudicateStoredRun(
   input: StoredRunAdjudicationInput,
 ): Promise<StoredRunAdjudicationResult> {
+  if (input.gating === false) {
+    return {
+      ok: false,
+      message: "Cannot adjudicate a non-gating ask run.",
+    };
+  }
+
   const runtime = createPipelineRuntime({
     cwd: input.repoPath,
     stdout: () => {},
     stderr: input.stderr ?? (() => {}),
   });
 
+  const hasClientEvidence = Boolean(input.evidence && input.evidence.length > 0);
+  if (hasClientEvidence && !input.allowClientEvidence) {
+    return {
+      ok: false,
+      message:
+        "Client-supplied evidence is disabled on MCP server by default. Provide an allowlisted 'check' command or start MCP with --allow-client-evidence.",
+    };
+  }
+
+  if (!input.diffSha) {
+    return {
+      ok: false,
+      message: "Stored run is missing diffSha; cannot safely adjudicate without diff binding.",
+    };
+  }
+
+  // Re-verify the stored diff against the repository before executing checks or settling claims.
+  if (input.target && input.target !== "pr" && input.target !== "patch") {
+    try {
+      const currentDiff = loadDiff({
+        cwd: input.repoPath,
+        staged: input.target === "staged",
+        base: input.target === "base" ? input.base : undefined,
+      });
+      if (currentDiff.meta.sha256 !== input.diffSha) {
+        return {
+          ok: false,
+          message: `Stored diff SHA mismatch (expected ${input.diffSha}, current ${currentDiff.meta.sha256}). Re-run dissent_review on the current code before adjudicating.`,
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        message: `Failed to verify stored diff binding: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
   const evidenceList: Evidence[] = [...(input.evidence ?? [])];
+  let serverExecutedCheck = false;
   if (input.check) {
-    const checkRes = await runCheckCommand(input.check, {
-      cwd: input.repoPath,
-      timeoutMs: input.timeoutMs ?? 120_000,
-      signal: input.signal,
-    });
-    evidenceList.push(createCheckEvidence(checkRes, input.diffSha ?? ""));
+    let wt: WorktreeSession | undefined;
+    try {
+      let effectiveCwd = input.repoPath;
+      if (input.target === "base" || input.target === "pr" || input.target === "patch") {
+        const gitRoot = resolveGitRoot(input.repoPath);
+        wt = await createIsolatedWorktree({
+          cwd: gitRoot,
+          baseRef: input.base,
+          pr: input.prNumber,
+          patchText: input.rawPatchText,
+        });
+        effectiveCwd = wt.worktreePath;
+        if (input.target === "pr") {
+          const prDiff = loadDiff({ cwd: effectiveCwd, pr: input.prNumber });
+          if (prDiff.meta.sha256 !== input.diffSha) {
+            return {
+              ok: false,
+              message: `PR diff SHA changed since review (expected ${input.diffSha}, got ${prDiff.meta.sha256}). Re-run dissent_review before adjudicating.`,
+            };
+          }
+        }
+      }
+
+      if (input.checkCwd) {
+        const boundaryRoot = wt ? effectiveCwd : resolveGitRoot(input.repoPath);
+        effectiveCwd = resolveContainedCheckCwd(boundaryRoot, effectiveCwd, input.checkCwd);
+      }
+
+      const extraEnv = parseCheckEnvEntries(input.checkEnv);
+      const checkRes = await runCheckCommand(input.check, {
+        cwd: effectiveCwd,
+        timeoutMs: input.checkTimeout ?? input.timeoutMs ?? 120_000,
+        signal: input.signal,
+        extraEnv,
+        inheritEnv: input.checkEnvInherit,
+      });
+      evidenceList.push(createCheckEvidence(checkRes, input.diffSha));
+      serverExecutedCheck = true;
+    } catch (err) {
+      return {
+        ok: false,
+        message: `Failed to run adjudication check: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    } finally {
+      if (wt) await wt.cleanup();
+    }
   }
 
   if (evidenceList.length === 0) {
@@ -2350,6 +2687,7 @@ export async function adjudicateStoredRun(
         version: input.preset.version,
         templateHash: "",
         ...(input.preset.schemaHash !== undefined ? { schemaHash: input.preset.schemaHash } : {}),
+        ...(input.preset.options !== undefined ? { options: input.preset.options } : {}),
       }
     : undefined;
   const schemaRes = resolveSchemaPresetForAdjudication(
@@ -2392,7 +2730,7 @@ export async function adjudicateStoredRun(
   }
 
   const adj = adjRes.value.adjudicationResult!;
-  const { status, exitCode } = computeStatusAndExitCode({
+  let { status, exitCode } = computeStatusAndExitCode({
     gating: true,
     answeredCount: input.ledger.quorum.answered,
     totalWitnesses: input.ledger.quorum.listed,
@@ -2400,18 +2738,35 @@ export async function adjudicateStoredRun(
     verdictGateBlocked: analyzeRes.value.gateEnvelope?.blocked ?? false,
   });
 
+  // Blocking Amendment 1: client-supplied evidence / structural receipts are non-gating
+  // without a server-executed check bound to the verified diff.
+  let effectiveVerdict = adj.verdict;
+  let nonGatingNote = "";
+  if (!serverExecutedCheck) {
+    if (effectiveVerdict === "confirmed") {
+      effectiveVerdict = "uncertain";
+    }
+    if (exitCode === EXIT_CODES.CLEAN || status === "clear") {
+      status = "review-required";
+      exitCode = EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED;
+    }
+    nonGatingNote =
+      "\n\n> Note: Client-supplied evidence (including structural offline receipts) is non-gating until signed sandboxes exist; a server-executed allowlisted check is required for exit 0 clearance.";
+  }
+
   const reply =
     `### Dissent Adjudication Report\n\n` +
-    `- **Verdict:** ${adj.verdict.toUpperCase()}\n` +
+    `- **Verdict:** ${effectiveVerdict.toUpperCase()}\n` +
     `- **Status:** ${status}\n` +
     `- **Exit Code:** ${exitCode}\n` +
     `- **Settlements (${adj.settlements.length}):** ${adj.settlements.map((s) => s.path).join(", ") || "none"}\n` +
     `- **Conflicts (${adj.conflicts.length}):** ${adj.conflicts.map((c) => c.path).join(", ") || "none"}\n\n` +
-    formatLedger(input.ledger, { adjudication: adj });
+    formatLedger(input.ledger, { adjudication: adj }) +
+    nonGatingNote;
 
   return {
     ok: true,
-    verdict: adj.verdict,
+    verdict: effectiveVerdict,
     status,
     exitCode,
     settlements: adj.settlements.length,

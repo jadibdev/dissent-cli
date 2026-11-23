@@ -20,7 +20,6 @@ export {
 };
 import { runInit } from "./core/init.js";
 import { runSkill } from "./core/skill.js";
-import { startMcpStdioServer } from "./mcp.js";
 import { loadConfig } from "./core/config.js";
 import { listAvailablePresets, resolvePreset } from "./core/presets.js";
 import { EXIT_CODES } from "./core/exit-codes.js";
@@ -52,6 +51,14 @@ function parsePositiveInt(val: string): number {
 function parsePositiveIntString(val: string): string {
   parsePositiveInt(val);
   return val.trim();
+}
+
+function parsePositiveNumber(val: string): number {
+  const n = Number(val.trim());
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new InvalidArgumentError(`Expected a positive number, got '${val}'.`);
+  }
+  return n;
 }
 
 function parseNonNegativeInt(val: string): number {
@@ -160,6 +167,12 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("--max-retries <n>", "Maximum witness retries", parseNonNegativeInt)
     .option("--max-concurrency <n>", "Maximum concurrent witness calls", parsePositiveInt)
     .option("--max-output-tokens <n>", "Maximum witness output tokens cap", parsePositiveInt)
+    .option(
+      "--max-input-tokens <n>",
+      "Maximum estimated input tokens per witness",
+      parsePositiveInt,
+    )
+    .option("--max-cost <usd>", "Maximum worst-case estimated USD spend", parsePositiveNumber)
     .option("--dry-run", "Preview routes, context, and diff without making network calls")
     .option("--worktree", "Run checks inside an isolated temporary git worktree")
     .option("-q, --quiet", "Suppress progress stderr messages")
@@ -219,6 +232,8 @@ export function createCli(deps: CliDeps = {}): Command {
         maxRetries: cmdOpts.maxRetries,
         maxConcurrency: cmdOpts.maxConcurrency,
         maxOutputTokens: cmdOpts.maxOutputTokens,
+        maxInputTokens: cmdOpts.maxInputTokens,
+        maxCost: cmdOpts.maxCost,
         dryRun: cmdOpts.dryRun,
         quiet: cmdOpts.quiet,
         signal: deps.signal,
@@ -265,6 +280,12 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("--max-retries <n>", "Maximum witness retries", parseNonNegativeInt)
     .option("--max-concurrency <n>", "Maximum concurrent witness calls", parsePositiveInt)
     .option("--max-output-tokens <n>", "Maximum witness output tokens cap", parsePositiveInt)
+    .option(
+      "--max-input-tokens <n>",
+      "Maximum estimated input tokens per witness",
+      parsePositiveInt,
+    )
+    .option("--max-cost <usd>", "Maximum worst-case estimated USD spend", parsePositiveNumber)
     .option("--dry-run", "Preview routes and context without making network calls")
     .option("--trust-repo-config", "Trust repository-local .dissentrc.json sensitive keys")
     .option("-q, --quiet", "Suppress progress stderr messages")
@@ -296,6 +317,8 @@ export function createCli(deps: CliDeps = {}): Command {
         maxRetries: cmdOpts.maxRetries,
         maxConcurrency: cmdOpts.maxConcurrency,
         maxOutputTokens: cmdOpts.maxOutputTokens,
+        maxInputTokens: cmdOpts.maxInputTokens,
+        maxCost: cmdOpts.maxCost,
         dryRun: cmdOpts.dryRun,
         quiet: cmdOpts.quiet,
         signal: deps.signal,
@@ -418,11 +441,17 @@ export function createCli(deps: CliDeps = {}): Command {
     .description("Start Model Context Protocol (MCP) stdio server")
     .option("--workspace <dir>", "Allowed workspace root directory (repeatable)", collectList)
     .option("--allow-check <cmd>", "Allowed check command (repeatable)", collectList)
+    .option(
+      "--allow-client-evidence",
+      "Allow non-gating client-supplied evidence in dissent_adjudicate",
+    )
     .option("--timeout <ms>", "Request timeout in milliseconds", parsePositiveInt)
     .action(async (cmdOpts) => {
+      const { startMcpStdioServer } = await import("./mcp.js");
       await startMcpStdioServer({
         workspaces: cmdOpts.workspace,
         allowChecks: cmdOpts.allowCheck,
+        allowClientEvidence: Boolean(cmdOpts.allowClientEvidence),
         timeout: cmdOpts.timeout,
         stderr: deps.stderr,
       });

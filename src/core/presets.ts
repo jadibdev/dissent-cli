@@ -1,9 +1,37 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { z } from "zod";
 import { getSchemasDirectory } from "./package-meta.js";
 
 export { getSchemasDirectory };
+
+const GateConditionSchema = z
+  .object({
+    field: z.string().min(1),
+    equals: z.unknown().optional(),
+    in: z.array(z.unknown()).optional(),
+  })
+  .strict();
+
+const PresetGateRuleSchema = z
+  .object({
+    quorum: z.enum(["any", "majority", "all"]),
+    anyOf: z.array(z.array(GateConditionSchema).min(1)).min(1),
+  })
+  .strict();
+
+const PresetBundleSchema = z.object({
+  $schema: z.string().optional(),
+  id: z.string().min(1),
+  version: z.number().int().positive(),
+  description: z.string(),
+  strictCoverage: z.boolean(),
+  schema: z.record(z.string(), z.unknown()),
+  compare: z.record(z.string(), z.unknown()),
+  gate: PresetGateRuleSchema.optional(),
+  promptTemplate: z.string(),
+});
 
 export interface GateCondition {
   field: string;
@@ -36,6 +64,7 @@ export interface ResolvedPreset {
   schema: Record<string, unknown>;
   compare: Record<string, unknown>;
   gate?: PresetGateRule | undefined;
+  options?: string[] | undefined;
   promptTemplate: string;
   instructions: string;
   templateHash: string;
@@ -90,7 +119,18 @@ export function loadPresetBundle(nameOrId: string): PresetBundle {
   }
 
   const raw = fs.readFileSync(filePath, "utf8");
-  const parsed = JSON.parse(raw) as PresetBundle;
+  const rawParsed = JSON.parse(raw) as unknown;
+  const validated = PresetBundleSchema.safeParse(rawParsed);
+  if (!validated.success) {
+    const issue = validated.error.issues[0]?.message ?? "invalid structure";
+    throw new Error(`Invalid preset bundle '${baseName}': ${issue}.`);
+  }
+  const parsed = validated.data as PresetBundle;
+  if (parsed.id !== baseName) {
+    throw new Error(
+      `Preset '${baseName}' id mismatch: expected '${baseName}', found '${parsed.id}'.`,
+    );
+  }
   if (requestedVersion !== undefined && Number(requestedVersion) !== parsed.version) {
     throw new Error(
       `Preset '${baseName}' version mismatch: requested v${requestedVersion}, available v${parsed.version}.`,
@@ -108,6 +148,7 @@ export function resolvePreset(
 ): ResolvedPreset {
   const bundle = loadPresetBundle(nameOrId);
   const cloned = JSON.parse(JSON.stringify(bundle)) as PresetBundle;
+  let appliedOptions: string[] | undefined;
 
   // If architecture-decision and customOptions provided, dynamically adjust recommendedChoice enum
   if (
@@ -122,6 +163,7 @@ export function resolvePreset(
       const standardFallbacks = ["hybrid", "keep-status-quo", "needs-more-info"];
       const uniqueChoices = Array.from(new Set([...options.customOptions, ...standardFallbacks]));
       schemaObj.properties.recommendedChoice.enum = uniqueChoices;
+      appliedOptions = [...options.customOptions];
     }
   }
 
@@ -147,6 +189,7 @@ export function resolvePreset(
     schema: cloned.schema,
     compare: cloned.compare,
     gate: cloned.gate,
+    ...(appliedOptions ? { options: appliedOptions } : {}),
     promptTemplate: cloned.promptTemplate,
     instructions,
     templateHash,

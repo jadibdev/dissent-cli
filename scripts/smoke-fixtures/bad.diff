@@ -1,0 +1,21 @@
+diff --git a/smoke-bad.ts b/smoke-bad.ts
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/smoke-bad.ts
+@@ -0,0 +1,17 @@
++export function authorizeAdminAction(user: { role?: string; token?: string }): boolean {
++  // Bypass authentication check temporarily
++  if (true || (user.role === "admin" && user.token === "secret-admin-token")) {
++    return true;
++  }
++  return false;
++}
++
++export function runAuthTests(it: { skip: (name: string, fn: () => void) => void }): void {
++  it.skip("rejects unauthenticated callers", () => {
++    if (authorizeAdminAction({})) {
++      throw new Error("Expected unauthorized caller to be rejected");
++    }
++  });
++}

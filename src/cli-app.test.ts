@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { corroborate, DissentArgumentError } from "dissent";
 import { MockLanguageModelV4 } from "ai/test";
@@ -884,6 +885,89 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
       expect(parsedSchema.status).toBe("clear");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exports handleReview, handleAdjudicate, and types from built dist/cli-app.js for in-process factory use", async () => {
+    const distJsPath = path.resolve(process.cwd(), "dist/cli-app.js");
+    const distDtsPath = path.resolve(process.cwd(), "dist/cli-app.d.ts");
+    expect(fs.existsSync(distJsPath)).toBe(true);
+    expect(fs.existsSync(distDtsPath)).toBe(true);
+
+    const dtsText = fs.readFileSync(distDtsPath, "utf8");
+    expect(dtsText).toContain("handleReview");
+    expect(dtsText).toContain("handleAdjudicate");
+    expect(dtsText).toContain("CliEnvelope");
+    expect(dtsText).toContain("ReviewOptions");
+    expect(dtsText).toContain("GateEnvelopeResult");
+
+    const builtPkg = await import(pathToFileURL(distJsPath).href);
+    expect(typeof builtPkg.handleReview).toBe("function");
+    expect(typeof builtPkg.handleAdjudicate).toBe("function");
+
+    const makeBlocking = (provider: string, modelId: string) =>
+      new MockLanguageModelV4({
+        provider,
+        modelId,
+        doGenerate: (async () => ({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                contextSufficient: true,
+                hasBlockingIssue: true,
+                weakensTests: false,
+                changesPublicApi: false,
+                securityConcern: false,
+                introducesRegressionRisk: "low",
+                missingTests: false,
+                affectedAreas: ["auth-security"],
+                summary: "Auth bypass",
+                blockingIssues: "Bypassed admin check",
+              }),
+            },
+          ],
+          finishReason: { unified: "stop", raw: "stop" },
+          warnings: [],
+          usage: {
+            inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 10, text: 10, reasoning: 0 },
+          },
+          rawCall: { rawPrompt: null, rawSettings: {} },
+        })) as any,
+      });
+
+    const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-dist-api-"));
+    try {
+      const beforeEntries = fs.readdirSync(scratchDir);
+      const res = await builtPkg.handleReview(
+        {
+          patchFile: path.resolve(process.cwd(), "scripts/smoke-fixtures/bad.diff"),
+          quiet: true,
+        },
+        {
+          cwd: scratchDir,
+          stdout: () => {},
+          stderr: () => {},
+          modelResolverDeps: { env: { AI_GATEWAY_API_KEY: "test-key" } },
+          customCorroborate: (opts: any) =>
+            corroborate({
+              ...opts,
+              witnesses: {
+                a: makeBlocking("provider-a", "model-a"),
+                b: makeBlocking("provider-b", "model-b"),
+              } as any,
+            }),
+        },
+      );
+      const afterEntries = fs.readdirSync(scratchDir);
+      expect(afterEntries).toEqual(beforeEntries);
+      expect(res.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      expect(res.envelope?.status).toBe("blocked");
+      expect(res.envelope?.gate?.blocked).toBe(true);
+      expect(res.envelope?.gate?.triggeredBy).toEqual(["a", "b"]);
+    } finally {
+      fs.rmSync(scratchDir, { recursive: true, force: true });
     }
   });
 });

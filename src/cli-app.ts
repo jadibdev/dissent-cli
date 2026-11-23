@@ -7,7 +7,17 @@ import {
   type ReviewOptions,
   type AskOptions,
   type AdjudicateOptions,
+  type CliEnvelope,
+  type GateEnvelopeResult,
 } from "./core/handlers.js";
+
+export {
+  handleReview,
+  handleAdjudicate,
+  type CliEnvelope,
+  type ReviewOptions,
+  type GateEnvelopeResult,
+};
 import { runInit } from "./core/init.js";
 import { runSkill } from "./core/skill.js";
 import { startMcpStdioServer } from "./mcp.js";

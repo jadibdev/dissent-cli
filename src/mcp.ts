@@ -4,13 +4,12 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { adjudicate, formatLedger, type Adjudication, type Evidence, type Ledger } from "dissent";
+import { type Evidence, type Ledger } from "dissent";
 import { handleReview, handleAsk, type ReviewOptions, type AskOptions } from "./core/handlers.js";
+import { adjudicateStoredRun } from "./core/run-pipeline.js";
 import { loadConfig } from "./core/config.js";
-import { runCheckCommand } from "./core/check-runner.js";
-import { createCheckEvidence, validateEvidenceAgainstPlan } from "./core/evidence-loader.js";
-import { computeStatusAndExitCode, type CliStatus, type ExitCode } from "./core/exit-codes.js";
-import { listAvailablePresets, resolvePreset, evaluateVerdictGate } from "./core/presets.js";
+import { type CliStatus, type ExitCode } from "./core/exit-codes.js";
+import { listAvailablePresets, resolvePreset } from "./core/presets.js";
 
 export interface StoredRun {
   runId: string;
@@ -390,83 +389,31 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
         );
       }
 
-      const evidenceList: Evidence[] = (args.evidence as Evidence[] | undefined) ?? [];
-
-      if (args.check) {
-        const checkRes = await runCheckCommand(args.check, {
-          cwd: stored.repoPath,
-          timeoutMs: defaultTimeout,
-          signal: extra.signal,
-        });
-        const checkEv = createCheckEvidence(checkRes, stored.diffSha ?? "");
-        evidenceList.push(checkEv);
-      }
-
-      if (evidenceList.length === 0) {
-        throw new Error(
-          "At least one evidence item or check command must be provided for adjudication.",
-        );
-      }
-
-      const validation = validateEvidenceAgainstPlan(
-        evidenceList,
-        stored.ledger.plan.fields as Record<string, unknown>,
-      );
-      if (validation.unbound.length > 0) {
-        const reasons = validation.unbound.map((u) => u.reason).join("; ");
-        throw new Error(`Unbound evidence pointer(s): ${reasons}`);
-      }
-
-      const adj: Adjudication = await adjudicate(stored.ledger, evidenceList, {
+      const result = await adjudicateStoredRun({
+        ledger: stored.ledger,
+        diffSha: stored.diffSha,
+        preset: stored.preset,
+        repoPath: stored.repoPath,
+        evidence: args.evidence as Evidence[] | undefined,
+        check: args.check,
         escalateOnReview: args.escalateOnReview,
+        timeoutMs: defaultTimeout,
+        signal: extra.signal,
+        stderr: writeErr,
       });
 
-      let verdictGateBlocked = false;
-      if (stored.preset?.id) {
-        const presetSpec =
-          stored.preset.version !== undefined
-            ? `${stored.preset.id}@${stored.preset.version}`
-            : stored.preset.id;
-        const resolvedPreset = resolvePreset(presetSpec);
-        if (stored.preset.schemaHash && resolvedPreset.schemaHash !== stored.preset.schemaHash) {
-          throw new Error(
-            `Preset '${presetSpec}' schemaHash mismatch during adjudication gate re-evaluation.`,
-          );
-        }
-        const answeredOutputs: Array<{ label: string; output: Record<string, unknown> }> = [];
-        for (const [label, wRecord] of Object.entries(stored.ledger.witnesses)) {
-          if (wRecord.status === "answered" && wRecord.output) {
-            answeredOutputs.push({ label, output: wRecord.output as Record<string, unknown> });
-          }
-        }
-        verdictGateBlocked = evaluateVerdictGate(resolvedPreset.gate, answeredOutputs).blocked;
+      if (!result.ok) {
+        throw new Error(result.message);
       }
-
-      const { status, exitCode } = computeStatusAndExitCode({
-        gating: true,
-        answeredCount: stored.ledger.quorum.answered,
-        totalWitnesses: stored.ledger.quorum.listed,
-        adjudicationVerdict: adj.verdict,
-        verdictGateBlocked,
-      });
-
-      const reply =
-        `### Dissent Adjudication Report\n\n` +
-        `- **Verdict:** ${adj.verdict.toUpperCase()}\n` +
-        `- **Status:** ${status}\n` +
-        `- **Exit Code:** ${exitCode}\n` +
-        `- **Settlements (${adj.settlements.length}):** ${adj.settlements.map((s) => s.path).join(", ") || "none"}\n` +
-        `- **Conflicts (${adj.conflicts.length}):** ${adj.conflicts.map((c) => c.path).join(", ") || "none"}\n\n` +
-        formatLedger(stored.ledger, { adjudication: adj });
 
       return {
-        content: [{ type: "text", text: reply }],
+        content: [{ type: "text", text: result.reply }],
         structuredContent: {
-          verdict: adj.verdict,
-          status,
-          exitCode,
-          settlements: adj.settlements.length,
-          conflicts: adj.conflicts.length,
+          verdict: result.verdict,
+          status: result.status,
+          exitCode: result.exitCode,
+          settlements: result.settlements,
+          conflicts: result.conflicts,
         },
       };
     },

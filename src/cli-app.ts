@@ -35,6 +35,7 @@ import {
 export interface CliDeps extends CommonHandlerDeps {
   exit?: ((code: number) => void) | undefined;
   signal?: AbortSignal | undefined;
+  homeDir?: string | undefined;
 }
 
 function parsePositiveInt(val: string): number {
@@ -149,6 +150,7 @@ export function createCli(deps: CliDeps = {}): Command {
       "Allow specific secret/binary file glob (repeatable)",
       collectList,
     )
+    .option("--allow-secret-content", "Allow content matching high-confidence secret patterns")
     .option("--timeout <ms>", "Witness execution timeout in milliseconds", parsePositiveInt)
     .option("--max-retries <n>", "Maximum witness retries", parseNonNegativeInt)
     .option("--max-concurrency <n>", "Maximum concurrent witness calls", parsePositiveInt)
@@ -161,6 +163,7 @@ export function createCli(deps: CliDeps = {}): Command {
       const cwd = deps.cwd ?? process.cwd();
       const loaded = loadConfig({
         cwd,
+        homeDir: deps.homeDir,
         trustRepoConfig: cmdOpts.trustRepoConfig,
       });
 
@@ -201,6 +204,7 @@ export function createCli(deps: CliDeps = {}): Command {
         saveLedger: cmdOpts.saveLedger,
         option: cmdOpts.option,
         allowSecretFiles: cmdOpts.allowSecretFiles,
+        allowSecretContent: cmdOpts.allowSecretContent,
         timeout: cmdOpts.timeout,
         maxRetries: cmdOpts.maxRetries,
         maxConcurrency: cmdOpts.maxConcurrency,
@@ -246,6 +250,7 @@ export function createCli(deps: CliDeps = {}): Command {
       "Allow specific secret/binary file glob (repeatable)",
       collectList,
     )
+    .option("--allow-secret-content", "Allow content matching high-confidence secret patterns")
     .option("--timeout <ms>", "Witness timeout in milliseconds", parsePositiveInt)
     .option("--max-retries <n>", "Maximum witness retries", parseNonNegativeInt)
     .option("--max-concurrency <n>", "Maximum concurrent witness calls", parsePositiveInt)
@@ -255,7 +260,11 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("-q, --quiet", "Suppress progress stderr messages")
     .action(async (question, cmdOpts) => {
       const cwd = deps.cwd ?? process.cwd();
-      const loaded = loadConfig({ cwd, trustRepoConfig: cmdOpts.trustRepoConfig });
+      const loaded = loadConfig({
+        cwd,
+        homeDir: deps.homeDir,
+        trustRepoConfig: cmdOpts.trustRepoConfig,
+      });
 
       const askOpts: AskOptions = {
         question,
@@ -272,6 +281,7 @@ export function createCli(deps: CliDeps = {}): Command {
         strictCoverage: cmdOpts.strictCoverage,
         format: cmdOpts.format,
         allowSecretFiles: cmdOpts.allowSecretFiles,
+        allowSecretContent: cmdOpts.allowSecretContent,
         timeout: cmdOpts.timeout,
         maxRetries: cmdOpts.maxRetries,
         maxConcurrency: cmdOpts.maxConcurrency,

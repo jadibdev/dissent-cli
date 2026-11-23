@@ -15,6 +15,7 @@ export interface LoadedSchemaResult {
 }
 
 export interface SchemaLoaderOptions {
+  cwd?: string | undefined;
   strictFillRequired?: boolean | undefined;
   strictCoverage?: boolean | undefined;
 }
@@ -210,10 +211,17 @@ export function loadAndNormalizeSchema(
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       rawJsonStr = trimmed;
     } else {
-      // Treat as file path
-      const filePath = path.resolve(trimmed);
+      // Treat as file path resolved against explicit cwd
+      const filePath = path.resolve(options.cwd ?? ".", trimmed);
       if (!fs.existsSync(filePath)) {
         throw new Error(`Schema file not found at: ${filePath}`);
+      }
+      const stat = fs.statSync(filePath);
+      if (stat.isDirectory()) {
+        throw new Error(`Schema path is a directory, expected a JSON file: ${filePath}`);
+      }
+      if (stat.size > MAX_SCHEMA_BYTES) {
+        throw new Error(`Schema exceeds maximum allowed size of 64 KB (${stat.size} bytes).`);
       }
       rawJsonStr = fs.readFileSync(filePath, "utf8");
     }

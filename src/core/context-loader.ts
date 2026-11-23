@@ -2,7 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { isSecretPath, isBinaryPath, isBinaryContent, filterFiles } from "./secrets-filter.js";
+import { CliError } from "./errors.js";
+import {
+  globMatch,
+  isSecretPath,
+  isBinaryPath,
+  isBinaryContent,
+  matchesAllowSecretGlob,
+  filterFiles,
+} from "./secrets-filter.js";
+import { EXIT_CODES } from "./exit-codes.js";
 
 export const LOCKFILE_NAMES = new Set([
   "pnpm-lock.yaml",
@@ -19,6 +28,19 @@ export const LOCKFILE_NAMES = new Set([
 
 const MAX_GIT_BUFFER = 50 * 1024 * 1024; // 50 MB
 const MAX_UNTRACKED_FILE_BYTES = 1024 * 1024; // 1 MB per untracked file
+export const MAX_RAW_PATCH_BYTES = 10 * 1024 * 1024; // 10 MB
+
+export function truncateUtf8Buffer(buf: Buffer, maxBytes: number): Buffer {
+  if (maxBytes <= 0) return Buffer.alloc(0);
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  let walked = 0;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80 && walked < 4) {
+    end--;
+    walked++;
+  }
+  return buf.subarray(0, end);
+}
 
 function isUnbornHeadError(err: unknown): boolean {
   const msg =
@@ -65,6 +87,66 @@ function resolveSafeRepoFile(rootDir: string, relPath: string): string | null {
   }
 }
 
+function toRepoRelativePosix(rootDir: string, cwd: string, rawPath: string): string | null {
+  const resolved = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
+  const rootReal = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : path.resolve(rootDir);
+  const rel = path.relative(rootReal, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    return null;
+  }
+  return rel.replace(/\\/g, "/");
+}
+
+function isGlobPattern(pattern: string): boolean {
+  return /[*?[\]{}]/.test(pattern);
+}
+
+function matchesAnyGlob(relPath: string, patterns: string[] = []): boolean {
+  if (patterns.length === 0) return false;
+  return patterns.some((pat) => globMatch(relPath, pat));
+}
+
+function listRepoFilesForGlob(rootDir: string): string[] {
+  const results: string[] = [];
+  const walk = (dir: string, relPrefix: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      if (entry.isSymbolicLink()) continue;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        results.push(rel);
+      }
+    }
+  };
+  walk(rootDir, "");
+  return results;
+}
+
+export function extractDiffChunkPaths(chunk: string): string[] {
+  const paths = new Set<string>();
+  const diffHeader = chunk.match(/^diff --git a\/(.+?) b\/(.+?)(?:\r?\n|$)/m);
+  if (diffHeader) {
+    if (diffHeader[1] && diffHeader[1] !== "/dev/null") paths.add(diffHeader[1]);
+    if (diffHeader[2] && diffHeader[2] !== "/dev/null") paths.add(diffHeader[2]);
+  }
+  for (const m of chunk.matchAll(/^(?:rename|copy) (?:from|to) (.+?)(?:\r?\n|$)/gm)) {
+    if (m[1] && m[1] !== "/dev/null") paths.add(m[1].trim());
+  }
+  for (const m of chunk.matchAll(/^(?:---|\+\+\+) [ab]\/(.+?)(?:\r?\n|$)/gm)) {
+    if (m[1] && m[1] !== "/dev/null") paths.add(m[1].trim());
+  }
+  return Array.from(paths);
+}
+
 export interface DiffMetadata {
   sha256: string;
   sourceSha256?: string | undefined;
@@ -90,9 +172,13 @@ export interface LoadedContextResult {
   contextFiles: string[];
   contextBytes: number;
   blockedFiles: string[];
+  omittedFiles: string[];
 }
 
-export function stripLockfilesFromDiff(diffText: string): {
+export function stripLockfilesFromDiff(
+  diffText: string,
+  ignorePatterns: string[] = [],
+): {
   stripped: string;
   omittedFiles: string[];
 } {
@@ -102,13 +188,16 @@ export function stripLockfilesFromDiff(diffText: string): {
 
   for (const chunk of fileDiffs) {
     if (!chunk.trim()) continue;
-    const match = chunk.match(/^diff --git a\/(.+?) b\/(.+?)(?:\r?\n|$)/m);
-    if (match && match[1]) {
-      const fileName = path.basename(match[1]);
-      if (LOCKFILE_NAMES.has(fileName)) {
-        omittedFiles.push(match[1]);
-        continue;
-      }
+    const chunkPaths = extractDiffChunkPaths(chunk);
+    const matchedLockfile = chunkPaths.find((p) => LOCKFILE_NAMES.has(path.posix.basename(p)));
+    if (matchedLockfile) {
+      omittedFiles.push(matchedLockfile);
+      continue;
+    }
+    const matchedIgnored = chunkPaths.find((p) => matchesAnyGlob(p, ignorePatterns));
+    if (matchedIgnored) {
+      omittedFiles.push(matchedIgnored);
+      continue;
     }
     remaining.push(chunk);
   }
@@ -119,36 +208,48 @@ export function stripLockfilesFromDiff(diffText: string): {
 export function filterSecretsFromDiff(
   diffText: string,
   allowSecretFiles: string[] = [],
-): { filtered: string; blockedFiles: string[] } {
+): { filtered: string; blockedFiles: string[]; binaryOmittedFiles: string[] } {
   const fileDiffs = diffText.split(/(?=^diff --git )/m);
   const remaining: string[] = [];
   const blockedFiles: string[] = [];
+  const binaryOmittedFiles: string[] = [];
 
   for (const chunk of fileDiffs) {
     if (!chunk.trim()) continue;
-    const match = chunk.match(/^diff --git a\/(.+?) b\/(.+?)(?:\r?\n|$)/m);
-    if (match && match[1]) {
-      const filePath = match[1];
-      const isAllowed = allowSecretFiles.some((g) => filePath === g || filePath.endsWith(g));
-      if (!isAllowed && (isSecretPath(filePath) || isBinaryPath(filePath))) {
-        blockedFiles.push(filePath);
-        continue;
-      }
+    const chunkPaths = extractDiffChunkPaths(chunk);
+
+    const secretPath = chunkPaths.find(
+      (p) => isSecretPath(p) && !matchesAllowSecretGlob(p, allowSecretFiles),
+    );
+    if (secretPath) {
+      blockedFiles.push(secretPath);
+      continue;
     }
+
+    const binPath = chunkPaths.find(
+      (p) => isBinaryPath(p) && !matchesAllowSecretGlob(p, allowSecretFiles),
+    );
+    if (binPath) {
+      binaryOmittedFiles.push(binPath);
+      continue;
+    }
+
     remaining.push(chunk);
   }
 
-  return { filtered: remaining.join(""), blockedFiles };
+  return { filtered: remaining.join(""), blockedFiles, binaryOmittedFiles };
 }
 
 export function getUntrackedFilesDiff(
   repoRoot: string,
   allowSecretFiles: string[] = [],
   maxUntrackedTotalBytes = 5 * 1024 * 1024,
+  ignorePatterns: string[] = [],
 ): {
   diffText: string;
   untrackedFiles: string[];
   blockedFiles: string[];
+  omittedFiles: string[];
   truncated: boolean;
 } {
   let lsOut: Buffer;
@@ -159,7 +260,13 @@ export function getUntrackedFilesDiff(
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch {
-    return { diffText: "", untrackedFiles: [], blockedFiles: [], truncated: false };
+    return {
+      diffText: "",
+      untrackedFiles: [],
+      blockedFiles: [],
+      omittedFiles: [],
+      truncated: false,
+    };
   }
 
   const filePaths = lsOut
@@ -169,6 +276,7 @@ export function getUntrackedFilesDiff(
     .filter(Boolean);
   const untrackedFiles: string[] = [];
   const blockedFiles: string[] = [];
+  const omittedFiles: string[] = [];
   let diffText = "";
   let totalBytes = 0;
   let truncated = false;
@@ -177,9 +285,18 @@ export function getUntrackedFilesDiff(
     const safePath = resolveSafeRepoFile(repoRoot, filePath);
     if (!safePath) continue;
 
-    const isAllowed = allowSecretFiles.some((g) => filePath === g || filePath.endsWith(g));
-    if (!isAllowed && (isSecretPath(filePath) || isBinaryPath(filePath))) {
+    if (matchesAnyGlob(filePath, ignorePatterns)) {
+      omittedFiles.push(filePath);
+      continue;
+    }
+
+    const isAllowed = matchesAllowSecretGlob(filePath, allowSecretFiles);
+    if (!isAllowed && isSecretPath(filePath)) {
       blockedFiles.push(filePath);
+      continue;
+    }
+    if (!isAllowed && isBinaryPath(filePath)) {
+      omittedFiles.push(filePath);
       continue;
     }
 
@@ -187,18 +304,19 @@ export function getUntrackedFilesDiff(
       const stat = fs.lstatSync(safePath);
       if (stat.isDirectory() || stat.isSymbolicLink()) continue;
       if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
-        blockedFiles.push(filePath);
+        omittedFiles.push(filePath);
         truncated = true;
         continue;
       }
       if (totalBytes + stat.size > maxUntrackedTotalBytes) {
+        omittedFiles.push(filePath);
         truncated = true;
         break;
       }
 
       const buf = fs.readFileSync(safePath);
       if (isBinaryContent(buf)) {
-        blockedFiles.push(filePath);
+        omittedFiles.push(filePath);
         continue;
       }
       const text = buf.toString("utf8");
@@ -219,7 +337,7 @@ export function getUntrackedFilesDiff(
     }
   }
 
-  return { diffText, untrackedFiles, blockedFiles, truncated };
+  return { diffText, untrackedFiles, blockedFiles, omittedFiles, truncated };
 }
 
 export function extractChangedFilesFromDiff(diffText: string): string[] {
@@ -243,6 +361,7 @@ export interface LoadDiffOptions {
   includeLockfiles?: boolean | undefined;
   maxDiffBytes?: number | undefined;
   allowSecretFiles?: string[] | undefined;
+  ignorePatterns?: string[] | undefined;
 }
 
 export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
@@ -250,11 +369,14 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   const gitRoot = resolveGitRoot(cwd);
   const maxDiffBytes = options.maxDiffBytes ?? 120_000;
   const allowSecretFiles = options.allowSecretFiles ?? [];
+  const ignorePatterns = options.ignorePatterns ?? [];
 
   let rawDiff = "";
   let target: DiffMetadata["target"] = "working-tree";
   let untrackedIncluded = false;
   let untrackedTruncated = false;
+  let untrackedBlocked: string[] = [];
+  let untrackedOmitted: string[] = [];
   let baseSha: string | undefined = options.base;
   let headSha: string | undefined;
 
@@ -273,10 +395,29 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
 
   if (options.stdin) {
     target = "stdin";
-    rawDiff = fs.readFileSync(0, "utf8");
+    const stdinBuf = fs.readFileSync(0);
+    if (stdinBuf.length > MAX_RAW_PATCH_BYTES) {
+      throw new Error(
+        `Stdin patch exceeds maximum allowed raw input of ${MAX_RAW_PATCH_BYTES} bytes.`,
+      );
+    }
+    rawDiff = stdinBuf.toString("utf8");
   } else if (options.patchFile) {
     target = "patch-file";
-    rawDiff = fs.readFileSync(path.resolve(cwd, options.patchFile), "utf8");
+    const resolvedPatch = path.resolve(cwd, options.patchFile);
+    if (!fs.existsSync(resolvedPatch)) {
+      throw new Error(`Patch file not found: '${resolvedPatch}'.`);
+    }
+    const stat = fs.statSync(resolvedPatch);
+    if (stat.isDirectory()) {
+      throw new Error(`Patch path '${resolvedPatch}' is a directory, expected a diff file.`);
+    }
+    if (stat.size > MAX_RAW_PATCH_BYTES) {
+      throw new Error(
+        `Patch file '${resolvedPatch}' exceeds maximum allowed size of ${MAX_RAW_PATCH_BYTES} bytes (${stat.size} bytes).`,
+      );
+    }
+    rawDiff = fs.readFileSync(resolvedPatch, "utf8");
   } else if (options.pr) {
     target = "pr";
     if (!/^[1-9]\d*$/.test(options.pr.trim())) {
@@ -358,7 +499,12 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
       rawDiff = "";
     }
     // Append untracked files
-    const untracked = getUntrackedFilesDiff(gitRoot, allowSecretFiles, maxDiffBytes);
+    const untracked = getUntrackedFilesDiff(
+      gitRoot,
+      allowSecretFiles,
+      maxDiffBytes,
+      ignorePatterns,
+    );
     if (untracked.diffText) {
       rawDiff += `\n${untracked.diffText}`;
       untrackedIncluded = true;
@@ -366,26 +512,46 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     if (untracked.truncated) {
       untrackedTruncated = true;
     }
+    untrackedBlocked = untracked.blockedFiles;
+    untrackedOmitted = untracked.omittedFiles;
   }
 
   const sourceSha256 = crypto.createHash("sha256").update(rawDiff).digest("hex");
 
-  // 1. Filter secrets
-  const { filtered: noSecretsDiff, blockedFiles } = filterSecretsFromDiff(
-    rawDiff,
-    allowSecretFiles,
-  );
+  // 1. Filter secrets (both a/ and b/ rename/copy paths)
+  const {
+    filtered: noSecretsDiff,
+    blockedFiles: diffSecretBlocked,
+    binaryOmittedFiles,
+  } = filterSecretsFromDiff(rawDiff, allowSecretFiles);
+  const blockedFiles = Array.from(new Set([...diffSecretBlocked, ...untrackedBlocked]));
 
-  // 2. Strip lockfiles
+  // 2. Strip lockfiles & trusted ignorePatterns
   let diffClean = noSecretsDiff;
-  let omittedFiles: string[] = [];
+  let omittedFiles: string[] = [...binaryOmittedFiles, ...untrackedOmitted];
   if (!options.includeLockfiles) {
-    const lockResult = stripLockfilesFromDiff(noSecretsDiff);
+    const lockResult = stripLockfilesFromDiff(noSecretsDiff, ignorePatterns);
     diffClean = lockResult.stripped;
-    omittedFiles = lockResult.omittedFiles;
+    omittedFiles = Array.from(new Set([...omittedFiles, ...lockResult.omittedFiles]));
+  } else if (ignorePatterns.length > 0) {
+    const ignoreResult = stripLockfilesFromDiff("", []);
+    void ignoreResult;
+    const chunks = noSecretsDiff.split(/(?=^diff --git )/m);
+    const kept: string[] = [];
+    for (const chunk of chunks) {
+      if (!chunk.trim()) continue;
+      const hit = extractDiffChunkPaths(chunk).find((p) => matchesAnyGlob(p, ignorePatterns));
+      if (hit) {
+        omittedFiles.push(hit);
+      } else {
+        kept.push(chunk);
+      }
+    }
+    diffClean = kept.join("");
+    omittedFiles = Array.from(new Set(omittedFiles));
   }
 
-  // 3. Measure against maxDiffBytes & truncate if necessary
+  // 3. Measure against maxDiffBytes & truncate UTF-8 cleanly
   const reviewedBytes = Buffer.byteLength(diffClean, "utf8");
   let truncated = untrackedTruncated;
   let finalText = diffClean;
@@ -393,7 +559,8 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   if (reviewedBytes > maxDiffBytes) {
     truncated = true;
     const buf = Buffer.from(diffClean, "utf8");
-    finalText = `${buf.subarray(0, maxDiffBytes).toString("utf8")}\n... [diff truncated: exceeded ${maxDiffBytes} bytes]`;
+    const safeSlice = truncateUtf8Buffer(buf, maxDiffBytes);
+    finalText = `${safeSlice.toString("utf8")}\n... [diff truncated: exceeded ${maxDiffBytes} bytes]`;
   }
 
   const sha256 = crypto.createHash("sha256").update(finalText).digest("hex");
@@ -425,7 +592,9 @@ export interface LoadContextOptions {
   changedFiles?: string[] | undefined;
   maxContextBytes?: number | undefined;
   allowSecretFiles?: string[] | undefined;
+  ignorePatterns?: string[] | undefined;
   gitRev?: string | undefined;
+  strictExplicitFiles?: boolean | undefined;
 }
 
 export function loadContext(options: LoadContextOptions = {}): LoadedContextResult {
@@ -434,36 +603,100 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
   const mode = options.contextMode ?? "changed-files";
   const maxBytes = options.maxContextBytes ?? 120_000;
   const allowSecrets = options.allowSecretFiles ?? [];
+  const ignorePatterns = options.ignorePatterns ?? [];
 
   if (mode === "diff-only") {
-    return { contextText: "", contextFiles: [], contextBytes: 0, blockedFiles: [] };
+    return {
+      contextText: "",
+      contextFiles: [],
+      contextBytes: 0,
+      blockedFiles: [],
+      omittedFiles: [],
+    };
   }
 
   const candidateFiles = new Set<string>();
+  const displayPathMap = new Map<string, string>();
+  const explicitFiles = new Set<string>();
+  const omittedFiles: string[] = [];
 
-  // Add explicit files
   if (options.files) {
+    let cachedRepoFiles: string[] | undefined;
     for (const f of options.files) {
-      candidateFiles.add(f);
+      if (isGlobPattern(f)) {
+        if (!cachedRepoFiles) {
+          cachedRepoFiles = listRepoFilesForGlob(gitRoot);
+        }
+        const normPat = f.replace(/\\/g, "/").replace(/^\.\//, "");
+        for (const rel of cachedRepoFiles) {
+          if (globMatch(rel, normPat)) {
+            const safe = resolveSafeRepoFile(gitRoot, rel);
+            if (safe) {
+              candidateFiles.add(rel);
+            }
+          }
+        }
+      } else {
+        const rel = toRepoRelativePosix(gitRoot, cwd, f);
+        if (!rel) {
+          if (options.strictExplicitFiles) {
+            throw new CliError(
+              "invalid-argument",
+              `Explicit context file '${f}' escapes repository root '${gitRoot}'.`,
+              EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            );
+          }
+          continue;
+        }
+        candidateFiles.add(rel);
+        displayPathMap.set(rel, f);
+        explicitFiles.add(rel);
+      }
     }
   }
 
-  // Add changed files
   if (options.changedFiles) {
     for (const f of options.changedFiles) {
+      if (matchesAnyGlob(f, ignorePatterns)) {
+        omittedFiles.push(f);
+        continue;
+      }
       candidateFiles.add(f);
     }
   }
 
-  const { allowed, blocked } = filterFiles(Array.from(candidateFiles), {
+  const { allowed, secretBlocked, binaryBlocked } = filterFiles(Array.from(candidateFiles), {
     allowSecretFiles: allowSecrets,
   });
+
+  if (options.strictExplicitFiles) {
+    const explicitSecrets = secretBlocked.filter((f) => explicitFiles.has(f));
+    if (explicitSecrets.length > 0) {
+      throw new CliError(
+        "secret-blocked",
+        `Explicit -f context file(s) blocked by secret policy: ${explicitSecrets.join(", ")}. Pass --allow-secret-files to override.`,
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      );
+    }
+    const explicitBinaries = binaryBlocked.filter((f) => explicitFiles.has(f));
+    if (explicitBinaries.length > 0) {
+      throw new CliError(
+        "invalid-argument",
+        `Explicit -f context file(s) appear to be binary: ${explicitBinaries.join(", ")}.`,
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      );
+    }
+  }
+
+  omittedFiles.push(...binaryBlocked);
+  const blockedSecrets = [...secretBlocked];
 
   let totalBytes = 0;
   const attachedFiles: string[] = [];
   const textBlocks: string[] = [];
 
   for (const relPath of allowed) {
+    const isExplicit = explicitFiles.has(relPath);
     try {
       let buf: Buffer | undefined;
 
@@ -475,39 +708,60 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
             stdio: ["ignore", "pipe", "pipe"],
           });
         } catch {
-          // Fall through to safe working-tree read if revision object isn't present locally
+          // Fall through if revision object isn't present locally (Stage 2 tightens gitRev isolation)
         }
       }
 
       if (!buf) {
         const safePath = resolveSafeRepoFile(gitRoot, relPath);
-        if (!safePath) continue;
+        if (!safePath) {
+          if (isExplicit && options.strictExplicitFiles) {
+            throw new CliError(
+              "invalid-argument",
+              `Explicit -f context file not found: '${relPath}'.`,
+              EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            );
+          }
+          continue;
+        }
+        const stat = fs.lstatSync(safePath);
+        const remaining = maxBytes - totalBytes;
+        if (stat.size > remaining && remaining <= 200) {
+          omittedFiles.push(relPath);
+          break;
+        }
         buf = fs.readFileSync(safePath);
       }
 
       if (isBinaryContent(buf)) {
-        blocked.push(relPath);
+        omittedFiles.push(relPath);
         continue;
       }
 
       if (totalBytes + buf.length > maxBytes) {
-        // Truncate file body to fit within bounds
         const available = Math.max(0, maxBytes - totalBytes);
+        const label = displayPathMap.get(relPath) ?? relPath;
         if (available > 200) {
-          const slice = buf.subarray(0, available).toString("utf8");
+          const slice = truncateUtf8Buffer(buf, available);
           textBlocks.push(
-            `--- File: ${relPath} (truncated) ---\n${slice}\n... [content truncated]`,
+            `--- File: ${label} (truncated) ---\n${slice.toString("utf8")}\n... [content truncated]`,
           );
-          attachedFiles.push(relPath);
-          totalBytes += available;
+          attachedFiles.push(label);
+          totalBytes += slice.length;
+        } else {
+          omittedFiles.push(relPath);
         }
         break;
       }
 
+      const label = displayPathMap.get(relPath) ?? relPath;
       totalBytes += buf.length;
-      attachedFiles.push(relPath);
-      textBlocks.push(`--- File: ${relPath} ---\n${buf.toString("utf8")}`);
-    } catch {
+      attachedFiles.push(label);
+      textBlocks.push(`--- File: ${label} ---\n${buf.toString("utf8")}`);
+    } catch (err) {
+      if (err instanceof CliError) {
+        throw err;
+      }
       // Skip unreadable
     }
   }
@@ -516,6 +770,7 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
     contextText: textBlocks.join("\n\n"),
     contextFiles: attachedFiles,
     contextBytes: totalBytes,
-    blockedFiles: blocked,
+    blockedFiles: Array.from(new Set(blockedSecrets)),
+    omittedFiles: Array.from(new Set(omittedFiles)),
   };
 }

@@ -4,6 +4,8 @@ import path from "node:path";
 import { z } from "zod";
 import { resolveGitRoot } from "./context-loader.js";
 
+export const MAX_CONFIG_BYTES = 64 * 1024; // 64 KB
+
 export const RepoConfigSchema = z
   .object({
     $schema: z.string().optional(),
@@ -20,9 +22,6 @@ export const RepoConfigSchema = z
     schema: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional(),
     preset: z.string().min(1).optional(),
     ignorePatterns: z.array(z.string()).optional(),
-    checks: z.array(z.string()).optional(),
-    cmd: z.string().optional(),
-    baseURL: z.string().url().optional(),
   })
   .strict();
 
@@ -42,10 +41,31 @@ const FORBIDDEN_UNTRUSTED_KEYS: Array<keyof RepoConfig> = [
   "schema",
   "preset",
   "ignorePatterns",
-  "checks",
-  "cmd",
-  "baseURL",
 ];
+
+const FAIL_ON_RANK: Record<"review-required" | "warnings" | "clear", number> = {
+  "review-required": 1,
+  warnings: 2,
+  clear: 3,
+};
+
+const CAP_KEYS = [
+  "timeout",
+  "maxRetries",
+  "maxConcurrency",
+  "maxOutputTokens",
+  "maxDiffBytes",
+  "maxContextBytes",
+] as const;
+
+const BUILTIN_CAP_CEILINGS: Record<(typeof CAP_KEYS)[number], number> = {
+  timeout: 180_000,
+  maxRetries: 0,
+  maxConcurrency: 4,
+  maxOutputTokens: 4096,
+  maxDiffBytes: 120_000,
+  maxContextBytes: 120_000,
+};
 
 function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
   const realRoot = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : path.resolve(rootDir);
@@ -56,11 +76,28 @@ function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-export function getGlobalConfigPath(): string {
-  return path.join(os.homedir(), ".config", "dissent", "config.json");
+export function getGlobalConfigPath(homeDir?: string | undefined): string {
+  return path.join(homeDir ?? os.homedir(), ".config", "dissent", "config.json");
 }
 
 function parseAndValidateConfigFile(filePath: string): RepoConfig {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch (err) {
+    throw new Error(
+      `Failed to inspect config file at ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (stat.isDirectory()) {
+    throw new Error(`Config path ${filePath} is a directory, expected a JSON file.`);
+  }
+  if (stat.size > MAX_CONFIG_BYTES) {
+    throw new Error(
+      `Config file ${filePath} exceeds maximum allowed size of ${MAX_CONFIG_BYTES} bytes (${stat.size} bytes).`,
+    );
+  }
+
   let rawContent: string;
   try {
     rawContent = fs.readFileSync(filePath, "utf8");
@@ -116,13 +153,14 @@ export function findConfigFile(startDir: string): string | null {
 export function loadConfig(options: {
   cwd?: string | undefined;
   repoRoot?: string | undefined;
+  homeDir?: string | undefined;
   trustRepoConfig?: boolean | undefined;
   explicitConfigPath?: string | undefined;
   globalConfigPath?: string | undefined;
 }): LoadedConfig {
   const cwd = options.cwd ?? process.cwd();
   const repoRoot = options.repoRoot ?? resolveGitRoot(cwd);
-  const globalPath = options.globalConfigPath ?? getGlobalConfigPath();
+  const globalPath = options.globalConfigPath ?? getGlobalConfigPath(options.homeDir);
   const globalConfig: RepoConfig = fs.existsSync(globalPath)
     ? parseAndValidateConfigFile(globalPath)
     : {};
@@ -159,15 +197,49 @@ export function loadConfig(options: {
       }
     }
 
-    // Path safety validation for schema path if provided as string
+    // Monotonic failOn tightening for untrusted repo configs
+    if (key === "failOn" && !trusted) {
+      const baseline = globalConfig.failOn ?? "review-required";
+      const candidate = val as "clear" | "warnings" | "review-required";
+      if (FAIL_ON_RANK[candidate] < FAIL_ON_RANK[baseline]) {
+        configOverrides.push(
+          `[BLOCKED] failOn: cannot loosen trusted '${baseline}' to '${candidate}' (requires --trust-repo-config)`,
+        );
+        continue;
+      }
+    }
+
+    // Monotonic resource/spend cap ceiling for untrusted repo configs
+    if ((CAP_KEYS as readonly string[]).includes(key) && !trusted) {
+      const capKey = key as (typeof CAP_KEYS)[number];
+      const baselineCeiling = globalConfig[capKey] ?? BUILTIN_CAP_CEILINGS[capKey];
+      const numVal = val as number;
+      if (numVal > baselineCeiling) {
+        configOverrides.push(
+          `[BLOCKED] ${capKey}: clamped ${numVal} to ceiling ${baselineCeiling} (requires --trust-repo-config)`,
+        );
+        (sanitized as Record<string, unknown>)[capKey] = baselineCeiling;
+        continue;
+      }
+    }
+
+    // Resolve and contain schema file path relative to the config file directory
     if (key === "schema" && typeof val === "string" && trusted) {
-      const resolvedSchemaPath = path.resolve(path.dirname(configPath), val);
-      if (fs.existsSync(resolvedSchemaPath)) {
-        if (!isPathInsideRoot(realRepoRoot, resolvedSchemaPath)) {
+      const trimmed = val.trim();
+      if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+        const resolvedSchemaPath = path.resolve(path.dirname(configPath), trimmed);
+        if (isRepoConfig && !isPathInsideRoot(realRepoRoot, resolvedSchemaPath)) {
           throw new Error(
             `Security error: Schema path '${val}' escapes repository root '${realRepoRoot}'`,
           );
         }
+        if (!fs.existsSync(resolvedSchemaPath)) {
+          throw new Error(
+            `Schema path '${val}' configured in '${configPath}' not found at '${resolvedSchemaPath}'.`,
+          );
+        }
+        (sanitized as Record<string, unknown>)["schema"] = fs.realpathSync(resolvedSchemaPath);
+        continue;
       }
     }
 

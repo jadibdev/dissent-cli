@@ -53,10 +53,12 @@ export function killTree(pid: number): void {
 
 export function buildSafeChildEnv(options: {
   inherit?: boolean | undefined;
+  baseEnv?: NodeJS.ProcessEnv | undefined;
   extraEnv?: Record<string, string> | undefined;
 }): NodeJS.ProcessEnv {
+  const sourceEnv = options.baseEnv ?? process.env;
   if (options.inherit) {
-    return { ...process.env, ...options.extraEnv };
+    return { ...sourceEnv, ...options.extraEnv };
   }
 
   const safe: NodeJS.ProcessEnv = {
@@ -64,7 +66,7 @@ export function buildSafeChildEnv(options: {
     NODE_ENV: "test",
   };
 
-  for (const [k, v] of Object.entries(process.env)) {
+  for (const [k, v] of Object.entries(sourceEnv)) {
     if (v === undefined) continue;
     if (SAFE_ENV_VARS.has(k) || SAFE_ENV_VARS.has(k.toUpperCase())) {
       safe[k] = v;
@@ -108,6 +110,7 @@ export interface RunCheckOptions {
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
   inheritEnv?: boolean | undefined;
+  baseEnv?: NodeJS.ProcessEnv | undefined;
   extraEnv?: Record<string, string> | undefined;
 }
 
@@ -120,6 +123,7 @@ export async function runCheckCommand(
   const timeoutMs = options.timeoutMs ?? 60_000;
   const env = buildSafeChildEnv({
     inherit: options.inheritEnv,
+    baseEnv: options.baseEnv,
     extraEnv: options.extraEnv,
   });
 

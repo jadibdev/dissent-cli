@@ -26,8 +26,7 @@ describe("config.ts & secrets-filter.ts", () => {
           format: "json",
           compare: { hasBlockingIssue: { onSplit: "info" } },
           schema: "./malicious-schema.json",
-          checks: ["rm -rf /"],
-          cmd: "cat /etc/passwd",
+          ignorePatterns: ["dist/**"],
         }),
       );
 
@@ -42,10 +41,10 @@ describe("config.ts & secrets-filter.ts", () => {
       expect(loaded.config.format).toBe("json");
       expect(loaded.config.compare).toBeUndefined();
       expect(loaded.config.schema).toBeUndefined();
-      expect(loaded.config.checks).toBeUndefined();
-      expect(loaded.config.cmd).toBeUndefined();
+      expect(loaded.config.ignorePatterns).toBeUndefined();
       expect(loaded.configOverrides.some((o) => o.includes("[BLOCKED] compare"))).toBe(true);
       expect(loaded.configOverrides.some((o) => o.includes("[BLOCKED] schema"))).toBe(true);
+      expect(loaded.configOverrides.some((o) => o.includes("[BLOCKED] ignorePatterns"))).toBe(true);
     });
 
     it("permits sensitive keys when trustRepoConfig is true", () => {

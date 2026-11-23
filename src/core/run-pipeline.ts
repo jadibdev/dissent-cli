@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   corroborate,
@@ -46,8 +47,11 @@ import {
   type CliStatus,
   type ExitCode,
 } from "./exit-codes.js";
-import { buildErrorEnvelope, type CliErrorCode } from "./errors.js";
+import { buildErrorEnvelope, CliError, type CliErrorCode } from "./errors.js";
+import { scanContentForSecrets, type SecretContentFinding } from "./secrets-filter.js";
 import type { RepoConfig } from "./config.js";
+
+const MAX_PROMPT_BYTES = 256 * 1024; // 256 KB
 
 export interface CommonHandlerDeps {
   cwd?: string | undefined;
@@ -88,6 +92,7 @@ export interface ReviewOptions {
   includeLockfiles?: boolean | undefined;
   saveLedger?: string | undefined;
   allowSecretFiles?: string[] | undefined;
+  allowSecretContent?: boolean | undefined;
   timeout?: number | undefined;
   maxRetries?: number | undefined;
   maxConcurrency?: number | undefined;
@@ -116,6 +121,7 @@ export interface AskOptions {
   excludeAuthor?: boolean | undefined;
   format?: "text" | "json" | undefined;
   allowSecretFiles?: string[] | undefined;
+  allowSecretContent?: boolean | undefined;
   timeout?: number | undefined;
   maxRetries?: number | undefined;
   maxConcurrency?: number | undefined;
@@ -153,14 +159,24 @@ export interface CliEnvelope {
   status: CliStatus;
   gating: boolean;
   blind: boolean;
-  preset?: { id: string; version: number; templateHash: string; schemaHash?: string } | undefined;
+  preset?:
+    | {
+        id: string;
+        version: number;
+        templateHash: string;
+        schemaHash?: string | undefined;
+        instructionsHash?: string | undefined;
+      }
+    | undefined;
   gate?: GateEnvelopeResult | null | undefined;
   diff?: LoadedDiffResult["meta"] | undefined;
   contextFiles?: string[] | undefined;
   contextBytes?: number | undefined;
   blockedFiles?: string[] | undefined;
+  omittedFiles?: string[] | undefined;
   authorExclusionMatched?: boolean | undefined;
   consistencyWarnings?: ConsistencyWarning[] | undefined;
+  promptInjectionSuspected?: string[] | undefined;
   configOverrides?: string[] | undefined;
   usage?: Record<string, unknown> | undefined;
   ledger?: unknown;
@@ -249,7 +265,13 @@ export type ResolvedInputState =
 export interface SchemaPresetState {
   resolvedPreset: ResolvedPreset | undefined;
   presetMeta:
-    | { id: string; version: number; templateHash: string; schemaHash?: string }
+    | {
+        id: string;
+        version: number;
+        templateHash: string;
+        schemaHash?: string | undefined;
+        instructionsHash?: string | undefined;
+      }
     | undefined;
   aiSchema: LoadedSchemaResult["aiSchema"] | undefined;
   compare: unknown;
@@ -270,6 +292,7 @@ export interface BudgetState {
 }
 
 export interface PromptState {
+  instructions: string;
   prompt: string;
 }
 
@@ -282,6 +305,7 @@ export interface DispatchState {
 export interface AnalyzeState {
   answeredWitnessOutputs: Array<{ label: string; output: Record<string, unknown> }>;
   consistencyWarnings: ConsistencyWarning[];
+  promptInjectionSuspected: string[];
   unanimousContextInsufficient: boolean;
   authorExclusionMatched: boolean;
   gateEnvelope: GateEnvelopeResult | null;
@@ -598,6 +622,7 @@ export async function resolveInput(
         includeLockfiles: rev.includeLockfiles,
         maxDiffBytes: rev.maxDiffBytes ?? rev.repoConfig?.maxDiffBytes,
         allowSecretFiles: rev.allowSecretFiles,
+        ignorePatterns: rev.repoConfig?.ignorePatterns,
       });
     } catch (err) {
       return fail(
@@ -606,6 +631,21 @@ export async function resolveInput(
         "Diff load error",
         EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
         "diff-load-error",
+      );
+    }
+
+    if (diffRes.meta.blockedFiles.length > 0) {
+      if (!policy.quiet) {
+        runtime.writeErr(
+          `[secrets] Blocked secret file(s): ${diffRes.meta.blockedFiles.join(", ")}\n`,
+        );
+      }
+      return fail(
+        runtime,
+        `Error: Diff targets secret file(s) blocked by default policy: ${diffRes.meta.blockedFiles.join(", ")}. Pass --allow-secret-files to override.\n`,
+        "Secret file blocked",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "secret-blocked",
       );
     }
 
@@ -658,19 +698,63 @@ export async function resolveInput(
       };
     }
 
-    const contextRes = loadContext({
-      cwd: runtime.cwd,
-      contextMode: rev.contextMode ?? "changed-files",
-      files: rev.files,
-      changedFiles: diffRes.changedFiles,
-      maxContextBytes: rev.maxContextBytes ?? rev.repoConfig?.maxContextBytes,
-      allowSecretFiles: rev.allowSecretFiles,
-      gitRev: rev.staged ? "" : rev.base ? "HEAD" : rev.pr ? diffRes.meta.head : undefined,
-    });
+    let contextRes: LoadedContextResult;
+    try {
+      contextRes = loadContext({
+        cwd: runtime.cwd,
+        contextMode: rev.contextMode ?? "changed-files",
+        files: rev.files,
+        changedFiles: diffRes.changedFiles,
+        maxContextBytes: rev.maxContextBytes ?? rev.repoConfig?.maxContextBytes,
+        allowSecretFiles: rev.allowSecretFiles,
+        ignorePatterns: rev.repoConfig?.ignorePatterns,
+        gitRev: rev.staged ? "" : rev.base ? "HEAD" : rev.pr ? diffRes.meta.head : undefined,
+        strictExplicitFiles: true,
+      });
+    } catch (err) {
+      const code = err instanceof CliError ? err.code : "invalid-argument";
+      return fail(
+        runtime,
+        `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+        err instanceof Error ? err.message : "Context load error",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        code,
+      );
+    }
 
     const allBlocked = Array.from(
       new Set([...diffRes.meta.blockedFiles, ...contextRes.blockedFiles]),
     );
+
+    if (!policy.quiet) {
+      runtime.writeErr(
+        `[context] Attached ${contextRes.contextFiles.length} file(s) (${contextRes.contextBytes} bytes)${
+          contextRes.contextFiles.length > 0 ? `: ${contextRes.contextFiles.join(", ")}` : ""
+        }\n`,
+      );
+      if (allBlocked.length > 0) {
+        runtime.writeErr(`[secrets] Blocked secret file(s): ${allBlocked.join(", ")}\n`);
+      }
+    }
+
+    if (!rev.allowSecretContent) {
+      const contentFindings: SecretContentFinding[] = [
+        ...scanContentForSecrets(diffRes.diffText, "diff", { diffOnlyAddedLines: true }),
+        ...scanContentForSecrets(contextRes.contextText, "context"),
+      ];
+      if (contentFindings.length > 0) {
+        const summary = contentFindings
+          .map((f) => `${f.source}:${f.line} [${f.ruleId}]`)
+          .join(", ");
+        return fail(
+          runtime,
+          `Error: Potential credential or secret detected in reviewed content (${summary}). Pass --allow-secret-content to override.\n`,
+          "Content secret detected",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "secret-content",
+        );
+      }
+    }
 
     return {
       ok: true,
@@ -687,10 +771,59 @@ export async function resolveInput(
   if (mode === "ask") {
     const ask = options as AskOptions;
     let questionText = ask.question ?? "";
-    if (ask.stdin) {
-      questionText = fs.readFileSync(0, "utf8");
-    } else if (ask.promptFile) {
-      questionText = fs.readFileSync(path.resolve(runtime.cwd, ask.promptFile), "utf8");
+    try {
+      if (ask.stdin) {
+        const buf = fs.readFileSync(0);
+        if (buf.length > MAX_PROMPT_BYTES) {
+          return fail(
+            runtime,
+            `Error: Stdin prompt exceeds maximum allowed size of ${MAX_PROMPT_BYTES} bytes.\n`,
+            "Prompt size limit exceeded",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "invalid-argument",
+          );
+        }
+        questionText = buf.toString("utf8");
+      } else if (ask.promptFile) {
+        const resolvedPromptPath = path.resolve(runtime.cwd, ask.promptFile);
+        if (!fs.existsSync(resolvedPromptPath)) {
+          return fail(
+            runtime,
+            `Error: Prompt file not found at '${resolvedPromptPath}'.\n`,
+            "Prompt file not found",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "invalid-argument",
+          );
+        }
+        const stat = fs.statSync(resolvedPromptPath);
+        if (stat.isDirectory()) {
+          return fail(
+            runtime,
+            `Error: Prompt path '${resolvedPromptPath}' is a directory, expected a file.\n`,
+            "Prompt path is directory",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "invalid-argument",
+          );
+        }
+        if (stat.size > MAX_PROMPT_BYTES) {
+          return fail(
+            runtime,
+            `Error: Prompt file '${resolvedPromptPath}' exceeds maximum allowed size of ${MAX_PROMPT_BYTES} bytes.\n`,
+            "Prompt size limit exceeded",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "invalid-argument",
+          );
+        }
+        questionText = fs.readFileSync(resolvedPromptPath, "utf8");
+      }
+    } catch (err) {
+      return fail(
+        runtime,
+        `Error reading prompt input: ${err instanceof Error ? err.message : String(err)}\n`,
+        "Prompt read error",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
     }
 
     if (!questionText.trim()) {
@@ -712,15 +845,63 @@ export async function resolveInput(
         cwd: runtime.cwd,
         timeoutMs: ask.cmdTimeout ?? 30_000,
         signal: ask.signal,
+        baseEnv: runtime.deps.env,
       });
       cmdContext = `\n\n=== Command Output (${ask.cmd}) ===\nExit code: ${cmdRes.exitCode}\n${cmdRes.stdout}\n${cmdRes.stderr}`;
     }
 
-    const contextRes = loadContext({
-      cwd: runtime.cwd,
-      files: ask.files,
-      allowSecretFiles: ask.allowSecretFiles,
-    });
+    let contextRes: LoadedContextResult;
+    try {
+      contextRes = loadContext({
+        cwd: runtime.cwd,
+        files: ask.files,
+        allowSecretFiles: ask.allowSecretFiles,
+        ignorePatterns: ask.repoConfig?.ignorePatterns,
+        strictExplicitFiles: true,
+      });
+    } catch (err) {
+      const code = err instanceof CliError ? err.code : "invalid-argument";
+      return fail(
+        runtime,
+        `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+        err instanceof Error ? err.message : "Context load error",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        code,
+      );
+    }
+
+    if (!policy.quiet) {
+      runtime.writeErr(
+        `[context] Attached ${contextRes.contextFiles.length} file(s) (${contextRes.contextBytes} bytes)${
+          contextRes.contextFiles.length > 0 ? `: ${contextRes.contextFiles.join(", ")}` : ""
+        }\n`,
+      );
+      if (contextRes.blockedFiles.length > 0) {
+        runtime.writeErr(
+          `[secrets] Blocked secret file(s): ${contextRes.blockedFiles.join(", ")}\n`,
+        );
+      }
+    }
+
+    if (!ask.allowSecretContent) {
+      const contentFindings: SecretContentFinding[] = [
+        ...scanContentForSecrets(questionText, "question"),
+        ...scanContentForSecrets(cmdContext, "cmd-output"),
+        ...scanContentForSecrets(contextRes.contextText, "context"),
+      ];
+      if (contentFindings.length > 0) {
+        const summary = contentFindings
+          .map((f) => `${f.source}:${f.line} [${f.ruleId}]`)
+          .join(", ");
+        return fail(
+          runtime,
+          `Error: Potential credential or secret detected in prompt/context (${summary}). Pass --allow-secret-content to override.\n`,
+          "Content secret detected",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "secret-content",
+        );
+      }
+    }
 
     return {
       ok: true,
@@ -971,6 +1152,7 @@ export function resolveSchemaPreset(
   let schemaRes: LoadedSchemaResult;
   try {
     schemaRes = loadAndNormalizeSchema(customSchemaInput ?? resolvedPreset.schema, {
+      cwd: runtime.cwd,
       strictFillRequired: opts.strictFillRequired,
       strictCoverage,
     });
@@ -998,6 +1180,7 @@ export function resolveSchemaPreset(
             version: resolvedPreset.version,
             templateHash: resolvedPreset.templateHash,
             schemaHash: resolvedPreset.schemaHash,
+            instructionsHash: resolvedPreset.instructionsHash,
           },
       aiSchema: schemaRes.aiSchema,
       compare: customSchemaInput ? (opts.repoConfig?.compare ?? {}) : resolvedPreset.compare,
@@ -1025,10 +1208,11 @@ export function resolveRoutes(
   }
 
   const opts = input.kind === "review" ? input.reviewOpts : input.askOpts;
+  const activeEnv = runtime.deps.env ?? runtime.deps.modelResolverDeps?.env ?? process.env;
   const rawWitnessList =
     opts.models ??
     opts.repoConfig?.models ??
-    (process.env["DISSENT_MODELS"] ? process.env["DISSENT_MODELS"].split(",") : []);
+    (activeEnv["DISSENT_MODELS"] ? activeEnv["DISSENT_MODELS"].split(",") : []);
 
   let parsedRoutes: ParsedWitnessRoute[];
   try {
@@ -1150,23 +1334,67 @@ export function preflightBudget(
   return { ok: true, value: {} };
 }
 
+function mintFenceNonce(payloads: string[]): string {
+  for (;;) {
+    const candidate = crypto.randomBytes(16).toString("hex");
+    if (!payloads.some((p) => p.includes(candidate))) {
+      return candidate;
+    }
+  }
+}
+
 export function buildPrompt(
   input: ResolvedInputState,
   schemaState: SchemaPresetState,
 ): PromptState {
   if (input.kind === "adjudicate") {
-    return { prompt: "" };
+    return { instructions: "", prompt: "" };
   }
 
   const resolvedPreset = schemaState.resolvedPreset!;
   if (input.kind === "review") {
+    const contextBody = input.contextRes.contextText || "(No additional context files)";
+    const diffBody = input.diffRes.diffText;
+    const nonce = mintFenceNonce([contextBody, diffBody]);
     return {
-      prompt: `${resolvedPreset.promptTemplate}\n\n=== Context Files ===\n${input.contextRes.contextText || "(No additional context files)"}\n\n=== Code Diff ===\n${input.diffRes.diffText}`,
+      instructions: resolvedPreset.instructions,
+      prompt: [
+        "Evaluate the untrusted repository context files and code diff below.",
+        "",
+        `<<<UNTRUSTED_DATA_${nonce}:CONTEXT_FILES>>>`,
+        contextBody,
+        `<<<END_UNTRUSTED_DATA_${nonce}:CONTEXT_FILES>>>`,
+        "",
+        `<<<UNTRUSTED_DATA_${nonce}:CODE_DIFF>>>`,
+        diffBody,
+        `<<<END_UNTRUSTED_DATA_${nonce}:CODE_DIFF>>>`,
+      ].join("\n"),
     };
   }
 
+  const contextBody = input.contextRes.contextText || "(None)";
+  const nonce = mintFenceNonce([input.questionText, contextBody, input.cmdContext]);
+  const sections = [
+    "Answer the user question below using the fenced untrusted context.",
+    "",
+    "=== Question ===",
+    input.questionText,
+    "",
+    `<<<UNTRUSTED_DATA_${nonce}:CONTEXT_FILES>>>`,
+    contextBody,
+    `<<<END_UNTRUSTED_DATA_${nonce}:CONTEXT_FILES>>>`,
+  ];
+  if (input.cmdContext) {
+    sections.push(
+      "",
+      `<<<UNTRUSTED_DATA_${nonce}:COMMAND_OUTPUT>>>`,
+      input.cmdContext.trim(),
+      `<<<END_UNTRUSTED_DATA_${nonce}:COMMAND_OUTPUT>>>`,
+    );
+  }
   return {
-    prompt: `${resolvedPreset.promptTemplate}\n\n=== Question ===\n${input.questionText}\n\n=== Context Files ===\n${input.contextRes.contextText || "(None)"}${input.cmdContext}`,
+    instructions: resolvedPreset.instructions,
+    prompt: sections.join("\n"),
   };
 }
 
@@ -1184,7 +1412,7 @@ export async function dispatch(
     if (adj.evidence && adj.evidence.length > 0) {
       for (const evPath of adj.evidence) {
         try {
-          evidenceList.push(...loadEvidenceFile(evPath));
+          evidenceList.push(...loadEvidenceFile(evPath, runtime.cwd));
         } catch (err) {
           return fail(
             runtime,
@@ -1248,12 +1476,13 @@ export async function dispatch(
   }
 
   // review / ask witness dispatch
+  const mergedModelDeps: ModelResolverDeps = {
+    ...runtime.deps.modelResolverDeps,
+    env: runtime.deps.modelResolverDeps?.env ?? runtime.deps.env,
+  };
   let witnessModels: Record<string, LanguageModel> = {};
   try {
-    witnessModels = await createWitnessModels(
-      routesState.parsedRoutes,
-      runtime.deps.modelResolverDeps,
-    );
+    witnessModels = await createWitnessModels(routesState.parsedRoutes, mergedModelDeps);
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err);
     const code: CliErrorCode = /API_KEY|api key|missing.*key/i.test(errText)
@@ -1343,6 +1572,7 @@ export async function dispatch(
       schema: schemaState.aiSchema as any,
       compare: schemaState.compare as any,
       strictCoverage: schemaState.strictCoverage,
+      ...(promptState.instructions ? { instructions: promptState.instructions } : {}),
       prompt: promptState.prompt,
       maxRetries: policy.maxRetries,
       maxConcurrency: policy.maxConcurrency,
@@ -1382,7 +1612,7 @@ export async function dispatch(
     if (input.reviewOpts.evidence) {
       for (const evPath of input.reviewOpts.evidence) {
         try {
-          evidenceList.push(...loadEvidenceFile(evPath));
+          evidenceList.push(...loadEvidenceFile(evPath, runtime.cwd));
         } catch (err) {
           return fail(
             runtime,
@@ -1438,6 +1668,7 @@ export function analyze(
 
   const answeredWitnessOutputs: Array<{ label: string; output: Record<string, unknown> }> = [];
   const consistencyWarnings: ConsistencyWarning[] = [];
+  const promptInjectionSuspected: string[] = [];
   let contextInsufficientCount = 0;
 
   for (const [label, wRecord] of Object.entries(ledger.witnesses)) {
@@ -1447,6 +1678,9 @@ export function analyze(
       if (mode === "review") {
         if (wOutput["contextSufficient"] === false) {
           contextInsufficientCount++;
+        }
+        if (wOutput["promptInjectionSuspected"] === true) {
+          promptInjectionSuspected.push(label);
         }
         const presetId = schemaState.resolvedPreset?.id;
         if (presetId) {
@@ -1476,6 +1710,7 @@ export function analyze(
     value: {
       answeredWitnessOutputs,
       consistencyWarnings,
+      promptInjectionSuspected,
       unanimousContextInsufficient,
       authorExclusionMatched,
       gateEnvelope,
@@ -1565,6 +1800,9 @@ export function serialize(
       verdictGateBlocked: gateEnvelope?.blocked ?? false,
     });
 
+    const mergedOmitted = Array.from(
+      new Set([...input.diffRes.meta.omittedFiles, ...input.contextRes.omittedFiles]),
+    );
     const envelope: CliEnvelope = {
       protocol: "dissent-cli/1",
       exitCode,
@@ -1573,12 +1811,14 @@ export function serialize(
       blind: true,
       preset: schemaState.presetMeta,
       gate: gateEnvelope,
-      diff: input.diffRes.meta,
+      diff: { ...input.diffRes.meta, omittedFiles: mergedOmitted },
       contextFiles: input.contextRes.contextFiles,
       contextBytes: input.contextRes.contextBytes,
       blockedFiles: input.allBlocked,
+      omittedFiles: mergedOmitted,
       authorExclusionMatched: analyzeState.authorExclusionMatched,
       consistencyWarnings: analyzeState.consistencyWarnings,
+      promptInjectionSuspected: analyzeState.promptInjectionSuspected,
       configOverrides: policy.configOverrides,
       usage: ledger.usage as Record<string, unknown>,
       ledger,
@@ -1599,6 +1839,9 @@ export function serialize(
       );
       if (gateEnvelope?.blocked) {
         rendered += `\n\n## Verdict gate: BLOCKED (${gateEnvelope.triggeredBy.join(", ")})\n`;
+      }
+      if (analyzeState.promptInjectionSuspected.length > 0) {
+        rendered += `\n\n## Warning: Prompt injection suspected by witness(es): ${analyzeState.promptInjectionSuspected.join(", ")}\n`;
       }
       if (adjudicationResult) {
         rendered += `\n\n## Adjudication: ${adjudicationResult.verdict.toUpperCase()}\n`;
@@ -1641,10 +1884,12 @@ export function serialize(
         version: resolvedPreset.version,
         templateHash: resolvedPreset.templateHash,
         schemaHash: resolvedPreset.schemaHash,
+        instructionsHash: resolvedPreset.instructionsHash,
       },
       contextFiles: input.contextRes.contextFiles,
       contextBytes: input.contextRes.contextBytes,
       blockedFiles: input.contextRes.blockedFiles,
+      omittedFiles: input.contextRes.omittedFiles,
       usage: ledger.usage as Record<string, unknown>,
       ledger,
     };

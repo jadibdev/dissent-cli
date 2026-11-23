@@ -25,6 +25,8 @@ describe("context-loader.ts, check-runner.ts & evidence-loader.ts", () => {
         process.env["GH_TOKEN"] = "secret-gh-token";
         process.env["MY_SECRET_AUTH"] = "super-secret";
         process.env["SAFE_VAR"] = "allowed-value";
+        process.env["CI"] = "true";
+        process.env["NODE_ENV"] = "production";
 
         const childEnv = buildSafeChildEnv({});
         expect(childEnv["AI_GATEWAY_API_KEY"]).toBeUndefined();

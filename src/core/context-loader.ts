@@ -88,9 +88,28 @@ function resolveSafeRepoFile(rootDir: string, relPath: string): string | null {
   }
 }
 
+export function resolveRealPathWithFallback(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  if (fs.existsSync(abs)) {
+    return fs.realpathSync(abs);
+  }
+  const missingParts: string[] = [];
+  let current = abs;
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return abs;
+    }
+    missingParts.unshift(path.basename(current));
+    current = parent;
+  }
+  return path.join(fs.realpathSync(current), ...missingParts);
+}
+
 function toRepoRelativePosix(rootDir: string, cwd: string, rawPath: string): string | null {
-  const resolved = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
-  const rootReal = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : path.resolve(rootDir);
+  const candidate = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+  const resolved = resolveRealPathWithFallback(candidate);
+  const rootReal = resolveRealPathWithFallback(rootDir);
   const rel = path.relative(rootReal, resolved);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     return null;

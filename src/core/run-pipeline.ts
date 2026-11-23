@@ -613,6 +613,18 @@ export function resolvePolicy(
   };
 }
 
+function buildCheckBaseEnv(depsEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
+  if (!depsEnv) return undefined;
+  return {
+    ...(process.env["PATH"] !== undefined ? { PATH: process.env["PATH"] } : {}),
+    ...(process.env["Path"] !== undefined ? { Path: process.env["Path"] } : {}),
+    ...(process.env["PATHEXT"] !== undefined ? { PATHEXT: process.env["PATHEXT"] } : {}),
+    ...(process.env["SYSTEMROOT"] !== undefined ? { SYSTEMROOT: process.env["SYSTEMROOT"] } : {}),
+    ...(process.env["COMSPEC"] !== undefined ? { COMSPEC: process.env["COMSPEC"] } : {}),
+    ...depsEnv,
+  };
+}
+
 export async function resolveInput(
   mode: PipelineMode,
   options: ReviewOptions | AskOptions | AdjudicateOptions,
@@ -963,7 +975,7 @@ export async function resolveInput(
         cwd: runtime.cwd,
         timeoutMs: ask.cmdTimeout ?? 30_000,
         signal: ask.signal,
-        baseEnv: runtime.deps.env,
+        baseEnv: buildCheckBaseEnv(runtime.deps.env),
       });
       cmdContext = `\n\n=== Command Output (${ask.cmd}) ===\nExit code: ${cmdRes.exitCode}\n${cmdRes.stdout}\n${cmdRes.stderr}`;
     }
@@ -1848,7 +1860,7 @@ export async function dispatch(
         timeoutMs: adj.checkTimeout ?? 60_000,
         signal: adj.signal,
         inheritEnv: adj.checkEnvInherit,
-        baseEnv: runtime.deps.env,
+        baseEnv: buildCheckBaseEnv(runtime.deps.env),
         extraEnv,
       });
       if (!policy.quiet) {
@@ -1977,7 +1989,7 @@ export async function dispatch(
         timeoutMs: rev.checkTimeout ?? 60_000,
         signal: rev.signal,
         inheritEnv: rev.checkEnvInherit,
-        baseEnv: runtime.deps.env,
+        baseEnv: buildCheckBaseEnv(runtime.deps.env),
         extraEnv,
       });
     } finally {

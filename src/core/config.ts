@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { resolveGitRoot } from "./context-loader.js";
+import { resolveGitRoot, resolveRealPathWithFallback } from "./context-loader.js";
 
 export const MAX_CONFIG_BYTES = 64 * 1024; // 64 KB
 
@@ -68,10 +68,8 @@ const BUILTIN_CAP_CEILINGS: Record<(typeof CAP_KEYS)[number], number> = {
 };
 
 function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
-  const realRoot = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : path.resolve(rootDir);
-  const realTarget = fs.existsSync(targetPath)
-    ? fs.realpathSync(targetPath)
-    : path.resolve(targetPath);
+  const realRoot = resolveRealPathWithFallback(rootDir);
+  const realTarget = resolveRealPathWithFallback(targetPath);
   const rel = path.relative(realRoot, realTarget);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }

@@ -15,8 +15,6 @@ const SAFE_ENV_VARS = new Set([
   "TMPDIR",
   "TEMP",
   "TMP",
-  "CI",
-  "NODE_ENV",
   "SYSTEMROOT",
   "COMSPEC",
   "WINDIR",

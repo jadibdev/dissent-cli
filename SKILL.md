@@ -20,15 +20,15 @@ Use `dissent-cli` to obtain multi-model consensus, detect critical regressions o
 
 3. **Check & Worktree Safety:**
    - For working tree reviews, pass `--check "<test-or-lint-command>"` to deterministically adjudicate findings.
-   - For PR diffs (`--pr <number>`) or patches, always pass `--worktree` with `--check` so checks execute inside an isolated git worktree rather than dirtying the host workspace.
+   - For PR diffs (`--pr <number>`), `--base <ref>` on a dirty tree, or patches, pass `--worktree` with `--check` so checks execute inside an isolated git worktree rather than dirtying the host workspace.
 
-4. **Semantic Exit Codes (Precedence: 1 -> 130 -> 3 -> 4 -> 2 -> 0):**
+4. **Semantic Exit Codes (Precedence: 1 -> 130/143 -> 3 -> 4 -> 2 -> 0):**
    - **`0`**: Clean / confirmed (all checks pass, no critical splits).
-   - **`1`**: Configuration or argument error (invalid flags, bad schemas, secret file detected).
-   - **`2`**: Epistemic / review attention required (unanimous context insufficient, unresolved critical dissent, or uncertain evidence). Do NOT ignore exit 2.
+   - **`1`**: Configuration, safety, budget, or argument error (invalid flags, bad schemas, secret file or content pattern detected, token/cost cap exceeded).
+   - **`2`**: Epistemic / review attention required (`blocked` verdict gate hit, unanimous context insufficient, unresolved critical dissent, uncertain evidence, or truncated diff). Do NOT ignore exit 2 (`blocked` is never suppressed).
    - **`3`**: All providers failed or network timeout with zero answers.
    - **`4`**: Deterministic rejection (failed test suite or check evidence refuted claims). Never ignore exit 4.
-   - **`130`**: Interrupted (SIGINT / Ctrl+C).
+   - **`130` / `143`**: Interrupted (`SIGINT` `130` / `SIGTERM` `143`), flushing settled partial ledger when available.
 
 ## Commands
 

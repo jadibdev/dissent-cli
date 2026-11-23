@@ -54,7 +54,10 @@ export function isPricingTableStale(now: Date = new Date(), maxAgeDays = STALE_D
 export function estimateInputTokensPerWitness(prompt: string, instructions?: string): number {
   const promptBytes = Buffer.byteLength(prompt, "utf8");
   const instrBytes = instructions ? Buffer.byteLength(instructions, "utf8") : 0;
-  return Math.ceil((promptBytes + instrBytes) / 4);
+  // Deliberately conservative budget guard: code diffs and JSON tokenize closer to
+  // ~3 bytes/token than English prose's ~4 bytes/token, so dividing by 3 errs high
+  // to prevent --max-input-tokens and --max-cost from under-estimating payloads.
+  return Math.ceil((promptBytes + instrBytes) / 3);
 }
 
 function normalizeModelLookupKey(route: string): string {

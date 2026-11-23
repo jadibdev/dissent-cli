@@ -91,7 +91,8 @@ describe("Stage 3: pricing, preflight, consistency, dry-run, and hardened MCP", 
 
     it("estimates input tokens deterministically and calculates worst-case run cost", () => {
       const tokens = estimateInputTokensPerWitness("a".repeat(400), "b".repeat(80));
-      expect(tokens).toBe(120);
+      expect(tokens).toBe(160);
+      expect(estimateInputTokensPerWitness("abcd")).toBe(2);
 
       const est = estimateRunCost({
         routes: ["openai/gpt-4o-mini", "google/gemini-2.5-flash"],

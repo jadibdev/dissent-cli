@@ -1,0 +1,217 @@
+import path from "node:path";
+import { formatLedger } from "dissent";
+import { computeActualCost } from "../pricing.js";
+import { computeStatusAndExitCode } from "../exit-codes.js";
+import {
+  emitJsonEnvelope,
+  writeAtomicJson,
+  type AdjudicateStageState,
+  type AnalyzeState,
+  type BudgetState,
+  type CliEnvelope,
+  type DispatchState,
+  type HandlerResult,
+  type PipelinePolicy,
+  type PipelineRuntime,
+  type ResolvedInputState,
+  type RoutesState,
+  type SchemaPresetState,
+} from "./types.js";
+
+export function serialize(
+  input: ResolvedInputState,
+  schemaState: SchemaPresetState,
+  analyzeState: AnalyzeState,
+  dispatchState: DispatchState,
+  adjudicateState: AdjudicateStageState,
+  policy: PipelinePolicy,
+  runtime: PipelineRuntime,
+  budgetState: BudgetState = {},
+  routesState?: RoutesState,
+): HandlerResult {
+  const { ledger } = dispatchState;
+  const { adjudicationResult, evidenceList } = adjudicateState;
+  const { gateEnvelope } = analyzeState;
+  const labelToRoute: Record<string, string> = {};
+  if (routesState) {
+    for (const r of routesState.parsedRoutes) {
+      labelToRoute[r.label] = `${r.scheme}:${r.route}`;
+    }
+  }
+  const actualCostUsd = computeActualCost(
+    ledger.usage.perWitness,
+    labelToRoute,
+    budgetState.livePricing,
+  );
+
+  if (input.kind === "review") {
+    const { status, exitCode } = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: ledger.quorum.answered,
+      totalWitnesses: ledger.quorum.listed,
+      advisory: ledger.advisory,
+      adjudicationVerdict: adjudicationResult?.verdict,
+      failOn: policy.failOn,
+      noEpistemicExit: policy.noEpistemicExit,
+      unanimousContextInsufficient: analyzeState.unanimousContextInsufficient,
+      truncatedDiff: input.diffRes.meta.truncated && !policy.allowTruncate,
+      verdictGateBlocked: gateEnvelope?.blocked ?? false,
+    });
+
+    const mergedOmitted = Array.from(
+      new Set([...input.diffRes.meta.omittedFiles, ...input.contextRes.omittedFiles]),
+    );
+    const envelope: CliEnvelope = {
+      protocol: "dissent-cli/1",
+      exitCode,
+      status,
+      gating: true,
+      blind: true,
+      preset: schemaState.presetMeta,
+      gate: gateEnvelope,
+      coverage: budgetState.coverage,
+      estimate: budgetState.estimate,
+      actualCostUsd,
+      diff: { ...input.diffRes.meta, omittedFiles: mergedOmitted },
+      contextFiles: input.contextRes.contextFiles,
+      contextBytes: input.contextRes.contextBytes,
+      blockedFiles: input.allBlocked,
+      omittedFiles: mergedOmitted,
+      unavailableContextFiles: input.contextRes.unavailableContextFiles,
+      authorExclusionMatched: analyzeState.authorExclusionMatched,
+      consistencyWarnings: analyzeState.consistencyWarnings,
+      promptInjectionSuspected: analyzeState.promptInjectionSuspected,
+      configOverrides: policy.configOverrides,
+      usage: ledger.usage as Record<string, unknown>,
+      ledger,
+      adjudication: adjudicationResult,
+    };
+
+    let rendered = "";
+    if (policy.format === "json") {
+      envelope.rendered = formatLedger(
+        ledger,
+        adjudicationResult ? { adjudication: adjudicationResult } : undefined,
+      );
+      rendered = emitJsonEnvelope(runtime, envelope);
+    } else {
+      rendered = formatLedger(
+        ledger,
+        adjudicationResult ? { adjudication: adjudicationResult } : undefined,
+      );
+      if (gateEnvelope?.blocked) {
+        rendered += `\n\n## Verdict gate: BLOCKED (${gateEnvelope.triggeredBy.join(", ")})\n`;
+      }
+      if (analyzeState.promptInjectionSuspected.length > 0) {
+        rendered += `\n\n## Warning: Prompt injection suspected by witness(es): ${analyzeState.promptInjectionSuspected.join(", ")}\n`;
+      }
+      if (adjudicationResult) {
+        rendered += `\n\n## Adjudication: ${adjudicationResult.verdict.toUpperCase()}\n`;
+        rendered += `Verdict Reason: ${adjudicationResult.verdictReason}\n`;
+      }
+      if (analyzeState.consistencyWarnings.length > 0) {
+        rendered += "\n\n## Consistency Warnings\n";
+        for (const cw of analyzeState.consistencyWarnings) {
+          rendered += `- [${cw.witnessLabel}] ${cw.message}\n`;
+        }
+      }
+      runtime.writeOut(rendered + "\n");
+    }
+
+    if (policy.saveLedger) {
+      writeAtomicJson(path.resolve(runtime.cwd, policy.saveLedger), envelope);
+    }
+
+    return { exitCode, envelope, output: rendered };
+  }
+
+  if (input.kind === "ask") {
+    const { status, exitCode } = computeStatusAndExitCode({
+      gating: false,
+      answeredCount: ledger.quorum.answered,
+      totalWitnesses: ledger.quorum.listed,
+    });
+
+    const resolvedPreset = schemaState.resolvedPreset!;
+    const envelope: CliEnvelope = {
+      protocol: "dissent-cli/1",
+      exitCode,
+      status,
+      gating: false,
+      blind: false,
+      preset: schemaState.presetMeta ?? {
+        id: resolvedPreset.id,
+        version: resolvedPreset.version,
+        templateHash: resolvedPreset.templateHash,
+        schemaHash: resolvedPreset.schemaHash,
+        instructionsHash: resolvedPreset.instructionsHash,
+        ...(resolvedPreset.options ? { options: resolvedPreset.options } : {}),
+      },
+      coverage: budgetState.coverage,
+      estimate: budgetState.estimate,
+      actualCostUsd,
+      contextFiles: input.contextRes.contextFiles,
+      contextBytes: input.contextRes.contextBytes,
+      blockedFiles: input.contextRes.blockedFiles,
+      omittedFiles: input.contextRes.omittedFiles,
+      usage: ledger.usage as Record<string, unknown>,
+      ledger,
+    };
+
+    let rendered = "";
+    if (policy.format === "json") {
+      envelope.rendered = formatLedger(ledger);
+      rendered = emitJsonEnvelope(runtime, envelope);
+    } else {
+      rendered = formatLedger(ledger);
+      runtime.writeOut(rendered + "\n");
+    }
+
+    return { exitCode, envelope, output: rendered };
+  }
+
+  // mode === "adjudicate"
+  const adjRes = adjudicationResult!;
+  const { status, exitCode } = computeStatusAndExitCode({
+    gating: true,
+    answeredCount: ledger.quorum.answered,
+    totalWitnesses: ledger.quorum.listed,
+    adjudicationVerdict: adjRes.verdict,
+    noEpistemicExit: policy.noEpistemicExit,
+    verdictGateBlocked: gateEnvelope?.blocked ?? false,
+  });
+
+  const envelope: CliEnvelope = {
+    protocol: "dissent-cli/1",
+    exitCode,
+    status,
+    gating: true,
+    blind: true,
+    preset: schemaState.presetMeta,
+    gate: gateEnvelope,
+    ledger,
+    adjudication: adjRes,
+  };
+
+  let rendered = "";
+  if (policy.format === "json") {
+    rendered = emitJsonEnvelope(runtime, envelope);
+  } else {
+    const gateHeader = gateEnvelope?.blocked
+      ? `## Verdict gate: BLOCKED (${gateEnvelope.triggeredBy.join(", ")})\n\n`
+      : "";
+    rendered =
+      gateHeader +
+      `## Dissent Adjudication Report\n\n` +
+      `- **Verdict:** ${adjRes.verdict.toUpperCase()}\n` +
+      `- **Status:** ${status}\n` +
+      `- **Exit code:** ${exitCode}\n` +
+      `- **Evidence items evaluated:** ${evidenceList.length}\n` +
+      `- **Settlements (${adjRes.settlements.length}):** ${adjRes.settlements.map((s) => s.path).join(", ") || "none"}\n` +
+      `- **Conflicts (${adjRes.conflicts.length}):** ${adjRes.conflicts.map((c) => c.path).join(", ") || "none"}\n\n` +
+      formatLedger(ledger, { adjudication: adjRes });
+    runtime.writeOut(rendered + "\n");
+  }
+
+  return { exitCode, envelope, output: rendered, adjudication: adjRes };
+}

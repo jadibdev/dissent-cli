@@ -108,6 +108,11 @@ export function createCli(deps: CliDeps = {}): Command {
       ]),
     )
     .option("--check <cmd>", "Run deterministic verification check command in background")
+    .option("--check-cwd <path>", "Working directory for --check (contained within repo root)")
+    .option("--check-timeout <ms>", "Timeout for --check command in milliseconds", parsePositiveInt)
+    .option("--check-env <KEY=VAL>", "Environment variable for --check (repeatable)", collectList)
+    .option("--check-env-inherit", "Inherit full caller environment for --check")
+    .option("--show-check-output", "Print --check stdout/stderr to stderr (witnesses stay blind)")
     .option("--evidence <path>", "Attach external evidence JSON file (repeatable)", collectList)
     .option(
       "-m, --models <model>",
@@ -188,6 +193,11 @@ export function createCli(deps: CliDeps = {}): Command {
         files: cmdOpts.files,
         contextMode: cmdOpts.contextMode,
         check: cmdOpts.check,
+        checkCwd: cmdOpts.checkCwd,
+        checkTimeout: cmdOpts.checkTimeout,
+        checkEnv: cmdOpts.checkEnv,
+        checkEnvInherit: cmdOpts.checkEnvInherit,
+        showCheckOutput: cmdOpts.showCheckOutput,
         evidence: cmdOpts.evidence,
         authorModel: cmdOpts.authorModel,
         excludeAuthor: cmdOpts.excludeAuthor,
@@ -325,7 +335,11 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("--evidence <path>", "Attach external evidence JSON file (repeatable)", collectList)
     .option("-p, --preset <name>", "Preset name for verdict gate evaluation on raw ledgers")
     .option("--check <cmd>", "Run local verification check command")
-    .option("--check-cwd <path>", "Working directory for --check")
+    .option("--check-cwd <path>", "Working directory for --check (contained within repo root)")
+    .option("--check-timeout <ms>", "Timeout for --check command in milliseconds", parsePositiveInt)
+    .option("--check-env <KEY=VAL>", "Environment variable for --check (repeatable)", collectList)
+    .option("--check-env-inherit", "Inherit full caller environment for --check")
+    .option("--show-check-output", "Print --check stdout/stderr to stderr")
     .option("--require-offline-receipt", "Require offline-verification-v1 receipts")
     .option("--escalate-on-review", "Escalate advisory to review-required", true)
     .option("--no-escalate-on-review", "Do not escalate advisory")
@@ -343,11 +357,16 @@ export function createCli(deps: CliDeps = {}): Command {
         evidence: cmdOpts.evidence,
         check: cmdOpts.check,
         checkCwd: cmdOpts.checkCwd,
+        checkTimeout: cmdOpts.checkTimeout,
+        checkEnv: cmdOpts.checkEnv,
+        checkEnvInherit: cmdOpts.checkEnvInherit,
+        showCheckOutput: cmdOpts.showCheckOutput,
         requireOfflineReceipt: cmdOpts.requireOfflineReceipt,
         escalateOnReview: cmdOpts.escalateOnReview,
         format: cmdOpts.format,
         noEpistemicExit: cmdOpts.epistemicExit === false,
         quiet: cmdOpts.quiet,
+        signal: deps.signal,
       };
       const result = await handleAdjudicate(adjudicateOpts, deps);
       program.setOptionValue("_exitCode", result.exitCode);

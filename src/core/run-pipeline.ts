@@ -15,6 +15,7 @@ import type { LanguageModel } from "ai";
 import {
   loadDiff,
   loadContext,
+  resolveGitRoot,
   type LoadedDiffResult,
   type LoadedContextResult,
 } from "./context-loader.js";
@@ -32,7 +33,12 @@ import {
   type ModelResolverDeps,
   type ParsedWitnessRoute,
 } from "./models.js";
-import { runCheckCommand, type CheckRunResult } from "./check-runner.js";
+import {
+  runCheckCommand,
+  parseCheckEnvEntries,
+  resolveContainedCheckCwd,
+  type CheckRunResult,
+} from "./check-runner.js";
 import { createIsolatedWorktree, type WorktreeSession } from "./worktree.js";
 import {
   createCheckEvidence,
@@ -79,6 +85,11 @@ export interface ReviewOptions {
   files?: string[] | undefined;
   contextMode?: "changed-files" | "diff-only" | undefined;
   check?: string | undefined;
+  checkCwd?: string | undefined;
+  checkTimeout?: number | undefined;
+  checkEnv?: string[] | undefined;
+  checkEnvInherit?: boolean | undefined;
+  showCheckOutput?: boolean | undefined;
   evidence?: string[] | undefined;
   authorModel?: string | undefined;
   excludeAuthor?: boolean | undefined;
@@ -139,6 +150,10 @@ export interface AdjudicateOptions {
   evidence?: string[] | undefined;
   check?: string | undefined;
   checkCwd?: string | undefined;
+  checkTimeout?: number | undefined;
+  checkEnv?: string[] | undefined;
+  checkEnvInherit?: boolean | undefined;
+  showCheckOutput?: boolean | undefined;
   requireOfflineReceipt?: boolean | undefined;
   escalateOnReview?: boolean | undefined;
   format?: "text" | "json" | undefined;
@@ -174,6 +189,7 @@ export interface CliEnvelope {
   contextBytes?: number | undefined;
   blockedFiles?: string[] | undefined;
   omittedFiles?: string[] | undefined;
+  unavailableContextFiles?: string[] | undefined;
   authorExclusionMatched?: boolean | undefined;
   consistencyWarnings?: ConsistencyWarning[] | undefined;
   promptInjectionSuspected?: string[] | undefined;
@@ -586,6 +602,7 @@ export async function resolveInput(
     }
 
     if (rev.check) {
+      const gitRoot = resolveGitRoot(runtime.cwd);
       if ((rev.pr || rev.patchFile || rev.stdin) && !rev.worktree) {
         return fail(
           runtime,
@@ -597,7 +614,7 @@ export async function resolveInput(
       }
       if (rev.staged && !rev.worktree) {
         try {
-          execFileSync("git", ["diff", "--quiet"], { cwd: runtime.cwd, stdio: "ignore" });
+          execFileSync("git", ["diff", "--quiet"], { cwd: gitRoot, stdio: "ignore" });
         } catch {
           return fail(
             runtime,
@@ -607,6 +624,50 @@ export async function resolveInput(
             "check-target-unsafe",
           );
         }
+      }
+      if (rev.base && !rev.worktree) {
+        try {
+          execFileSync("git", ["diff", "HEAD", "--quiet"], { cwd: gitRoot, stdio: "ignore" });
+        } catch {
+          return fail(
+            runtime,
+            "Error: Cannot run --check on --base with dirty working-tree modifications without --worktree. Stash/commit changes or pass --worktree.\n",
+            "Dirty working tree for --base --check",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "check-target-unsafe",
+          );
+        }
+      }
+      if (
+        rev.checkTimeout !== undefined &&
+        (typeof rev.checkTimeout !== "number" ||
+          !Number.isSafeInteger(rev.checkTimeout) ||
+          rev.checkTimeout <= 0)
+      ) {
+        return fail(
+          runtime,
+          `Error: Invalid --check-timeout '${String(rev.checkTimeout)}': expected a positive integer.\n`,
+          "Invalid check timeout",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "invalid-argument",
+        );
+      }
+      try {
+        if (rev.checkEnv) {
+          parseCheckEnvEntries(rev.checkEnv);
+        }
+        // Pre-validate --check-cwd containment inside gitRoot when not needing worktree creation
+        if (rev.checkCwd) {
+          resolveContainedCheckCwd(gitRoot, runtime.cwd, rev.checkCwd);
+        }
+      } catch (err) {
+        return fail(
+          runtime,
+          `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+          err instanceof Error ? err.message : "Invalid check options",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "invalid-argument",
+        );
       }
     }
 
@@ -708,7 +769,15 @@ export async function resolveInput(
         maxContextBytes: rev.maxContextBytes ?? rev.repoConfig?.maxContextBytes,
         allowSecretFiles: rev.allowSecretFiles,
         ignorePatterns: rev.repoConfig?.ignorePatterns,
-        gitRev: rev.staged ? "" : rev.base ? "HEAD" : rev.pr ? diffRes.meta.head : undefined,
+        gitRev: rev.staged
+          ? ""
+          : rev.base
+            ? "HEAD"
+            : rev.pr
+              ? (diffRes.meta.head ?? "")
+              : undefined,
+        prNumber: rev.pr,
+        patchOrStdinTarget: Boolean((rev.patchFile || rev.stdin) && !rev.worktree),
         strictExplicitFiles: true,
       });
     } catch (err) {
@@ -732,6 +801,11 @@ export async function resolveInput(
           contextRes.contextFiles.length > 0 ? `: ${contextRes.contextFiles.join(", ")}` : ""
         }\n`,
       );
+      if (contextRes.unavailableContextFiles.length > 0) {
+        runtime.writeErr(
+          `[context] Unavailable at target revision (skipped): ${contextRes.unavailableContextFiles.join(", ")}\n`,
+        );
+      }
       if (allBlocked.length > 0) {
         runtime.writeErr(`[secrets] Blocked secret file(s): ${allBlocked.join(", ")}\n`);
       }
@@ -1398,6 +1472,119 @@ export function buildPrompt(
   };
 }
 
+function writeAtomicJson(targetPath: string, payload: unknown): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+function buildPartialLedgerFromSettled(
+  settledWitnesses: Map<string, any>,
+  routes: ParsedWitnessRoute[],
+): Record<string, unknown> {
+  const witnessesObj: Record<string, unknown> = {};
+  let answered = 0;
+  let failed = 0;
+  let excluded = 0;
+  for (const [label, rec] of settledWitnesses.entries()) {
+    witnessesObj[label] = rec;
+    if (rec?.status === "answered") answered++;
+    else if (rec?.status === "failed") failed++;
+    else if (rec?.status === "excluded") excluded++;
+  }
+  return {
+    protocol: "dissent-ledger/1",
+    partial: true,
+    quorum: {
+      listed: routes.length,
+      answered,
+      failed,
+      excluded,
+    },
+    witnesses: witnessesObj,
+  };
+}
+
+function handleInterruptedDispatch(
+  signal: AbortSignal,
+  settledWitnesses: Map<string, any>,
+  input: ResolvedInputState,
+  schemaState: SchemaPresetState,
+  routesState: RoutesState,
+  policy: PipelinePolicy,
+  runtime: PipelineRuntime,
+): StageResult<DispatchState> {
+  const reason = signal.reason as { signalName?: string } | undefined;
+  const signalName = reason?.signalName === "SIGTERM" ? "SIGTERM" : "SIGINT";
+  const { status, exitCode } = resolveRunOutcome({ kind: "interrupted", signal: signalName });
+  const partialLedger = buildPartialLedgerFromSettled(settledWitnesses, routesState.parsedRoutes);
+
+  const partialEnvelope: CliEnvelope = {
+    protocol: "dissent-cli/1",
+    exitCode,
+    status,
+    gating: policy.gating,
+    blind: policy.blind,
+    ...(schemaState.presetMeta ? { preset: schemaState.presetMeta } : {}),
+    ...(input.kind === "review"
+      ? {
+          diff: input.diffRes.meta,
+          contextFiles: input.contextRes.contextFiles,
+          contextBytes: input.contextRes.contextBytes,
+          blockedFiles: input.allBlocked,
+          omittedFiles: Array.from(
+            new Set([...input.diffRes.meta.omittedFiles, ...input.contextRes.omittedFiles]),
+          ),
+          unavailableContextFiles: input.contextRes.unavailableContextFiles,
+        }
+      : input.kind === "ask"
+        ? {
+            contextFiles: input.contextRes.contextFiles,
+            contextBytes: input.contextRes.contextBytes,
+            blockedFiles: input.contextRes.blockedFiles,
+          }
+        : {}),
+    ...(policy.configOverrides && policy.configOverrides.length > 0
+      ? { configOverrides: policy.configOverrides }
+      : {}),
+    ledger: partialLedger,
+  };
+
+  if (policy.saveLedger) {
+    try {
+      writeAtomicJson(path.resolve(runtime.cwd, policy.saveLedger), partialEnvelope);
+    } catch {
+      // Best-effort partial save
+    }
+  }
+
+  runtime.writeErr(
+    `[interrupted] Received ${signalName}; settled ${(partialLedger["quorum"] as { answered: number }).answered}/${routesState.parsedRoutes.length} witness(es).\n`,
+  );
+
+  if (policy.format === "json") {
+    const rendered = emitJsonEnvelope(runtime, partialEnvelope);
+    return { ok: false, failure: { exitCode, envelope: partialEnvelope, output: rendered } };
+  }
+
+  return {
+    ok: false,
+    failure: { exitCode, envelope: partialEnvelope, output: `Interrupted (${signalName})` },
+  };
+}
+
 export async function dispatch(
   input: ResolvedInputState,
   schemaState: SchemaPresetState,
@@ -1426,17 +1613,43 @@ export async function dispatch(
     }
 
     if (adj.check) {
+      let checkCwd: string;
+      let extraEnv: Record<string, string> | undefined;
+      try {
+        const gitRoot = resolveGitRoot(runtime.cwd);
+        checkCwd = resolveContainedCheckCwd(gitRoot, runtime.cwd, adj.checkCwd);
+        if (adj.checkEnv) {
+          extraEnv = parseCheckEnvEntries(adj.checkEnv);
+        }
+      } catch (err) {
+        return fail(
+          runtime,
+          `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+          err instanceof Error ? err.message : "Invalid check options",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "invalid-argument",
+        );
+      }
+
       if (!policy.quiet) {
         runtime.writeErr(`[check] Running command: ${adj.check}\n`);
       }
       const checkResult = await runCheckCommand(adj.check, {
-        cwd: adj.checkCwd ?? runtime.cwd,
+        cwd: checkCwd,
+        timeoutMs: adj.checkTimeout ?? 60_000,
         signal: adj.signal,
+        inheritEnv: adj.checkEnvInherit,
+        baseEnv: runtime.deps.env,
+        extraEnv,
       });
       if (!policy.quiet) {
         runtime.writeErr(
           `[check] Outcome: ${checkResult.outcome} (exit ${checkResult.exitCode}, ${checkResult.durationMs}ms)\n`,
         );
+      }
+      if (adj.showCheckOutput) {
+        if (checkResult.stdout) runtime.writeErr(`[check stdout]\n${checkResult.stdout}\n`);
+        if (checkResult.stderr) runtime.writeErr(`[check stderr]\n${checkResult.stderr}\n`);
       }
       const diffSha = ((input.ledger as any).diff?.sha256 ?? input.envelopeDiffSha ?? "") as string;
       evidenceList.push(createCheckEvidence(checkResult, diffSha));
@@ -1497,6 +1710,9 @@ export async function dispatch(
     );
   }
 
+  const opts = input.kind === "review" ? input.reviewOpts : input.askOpts;
+  const settledWitnesses = new Map<string, any>();
+
   let checkResult: CheckRunResult | undefined;
   if (input.kind === "review" && input.reviewOpts.check) {
     const rev = input.reviewOpts;
@@ -1504,18 +1720,19 @@ export async function dispatch(
       runtime.writeErr(`[check] Running command: ${rev.check}\n`);
     }
 
-    let checkCwd = runtime.cwd;
+    const gitRoot = resolveGitRoot(runtime.cwd);
+    let checkCwd: string;
     let worktreeSession: WorktreeSession | undefined;
-    if (rev.worktree && (rev.pr || rev.patchFile || rev.stdin || rev.staged)) {
+    if (rev.worktree && (rev.base || rev.pr || rev.patchFile || rev.stdin || rev.staged)) {
       try {
+        const usePatchApply = Boolean(rev.patchFile || rev.stdin || rev.staged);
         worktreeSession = await createIsolatedWorktree({
-          cwd: runtime.cwd,
-          baseRef: rev.base,
+          cwd: gitRoot,
+          baseRef: usePatchApply ? rev.base : undefined,
           pr: rev.pr,
-          patchText:
-            rev.patchFile || rev.stdin || rev.staged ? input.diffRes.rawPatchText : undefined,
+          headSha: rev.pr ? input.diffRes.meta.head : undefined,
+          patchText: usePatchApply ? input.diffRes.rawPatchText : undefined,
         });
-        checkCwd = worktreeSession.worktreePath;
       } catch (err) {
         return fail(
           runtime,
@@ -1528,10 +1745,31 @@ export async function dispatch(
     }
 
     try {
+      try {
+        checkCwd = resolveContainedCheckCwd(
+          gitRoot,
+          runtime.cwd,
+          rev.checkCwd,
+          worktreeSession?.worktreePath,
+        );
+      } catch (err) {
+        return fail(
+          runtime,
+          `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+          err instanceof Error ? err.message : "Invalid --check-cwd",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "invalid-argument",
+        );
+      }
+
+      const extraEnv = rev.checkEnv ? parseCheckEnvEntries(rev.checkEnv) : undefined;
       checkResult = await runCheckCommand(rev.check!, {
         cwd: checkCwd,
-        timeoutMs: rev.timeout ?? 60_000,
+        timeoutMs: rev.checkTimeout ?? 60_000,
         signal: rev.signal,
+        inheritEnv: rev.checkEnvInherit,
+        baseEnv: runtime.deps.env,
+        extraEnv,
       });
     } finally {
       if (worktreeSession) {
@@ -1539,14 +1777,29 @@ export async function dispatch(
       }
     }
 
+    if (rev.signal?.aborted) {
+      return handleInterruptedDispatch(
+        rev.signal,
+        settledWitnesses,
+        input,
+        schemaState,
+        routesState,
+        policy,
+        runtime,
+      );
+    }
+
     if (!policy.quiet) {
       runtime.writeErr(
         `[check] Outcome: ${checkResult.outcome} (exit ${checkResult.exitCode}, ${checkResult.durationMs}ms)\n`,
       );
     }
+    if (rev.showCheckOutput) {
+      if (checkResult.stdout) runtime.writeErr(`[check stdout]\n${checkResult.stdout}\n`);
+      if (checkResult.stderr) runtime.writeErr(`[check stderr]\n${checkResult.stderr}\n`);
+    }
   }
 
-  const opts = input.kind === "review" ? input.reviewOpts : input.askOpts;
   const corroborateFn = runtime.deps.customCorroborate ?? corroborate;
   const provenance =
     input.kind === "review" &&
@@ -1578,6 +1831,7 @@ export async function dispatch(
       maxConcurrency: policy.maxConcurrency,
       timeout: { totalMs: policy.timeoutMs },
       onWitness: (label, record) => {
+        settledWitnesses.set(label, record);
         if (!policy.quiet) {
           runtime.writeErr(`[settled] ${label}: ${record.status} (${record.durationMs}ms)\n`);
         }
@@ -1592,6 +1846,17 @@ export async function dispatch(
 
     ledger = await corroborateFn(corroborateOpts);
   } catch (err) {
+    if (opts.signal?.aborted) {
+      return handleInterruptedDispatch(
+        opts.signal,
+        settledWitnesses,
+        input,
+        schemaState,
+        routesState,
+        policy,
+        runtime,
+      );
+    }
     const exitCode = DissentArgumentError.isInstance(err)
       ? EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR
       : EXIT_CODES.ALL_PROVIDERS_FAILED;
@@ -1816,6 +2081,7 @@ export function serialize(
       contextBytes: input.contextRes.contextBytes,
       blockedFiles: input.allBlocked,
       omittedFiles: mergedOmitted,
+      unavailableContextFiles: input.contextRes.unavailableContextFiles,
       authorExclusionMatched: analyzeState.authorExclusionMatched,
       consistencyWarnings: analyzeState.consistencyWarnings,
       promptInjectionSuspected: analyzeState.promptInjectionSuspected,
@@ -1857,9 +2123,7 @@ export function serialize(
     }
 
     if (policy.saveLedger) {
-      const savePath = path.resolve(runtime.cwd, policy.saveLedger);
-      fs.mkdirSync(path.dirname(savePath), { recursive: true });
-      fs.writeFileSync(savePath, JSON.stringify(envelope, null, 2), "utf8");
+      writeAtomicJson(path.resolve(runtime.cwd, policy.saveLedger), envelope);
     }
 
     return { exitCode, envelope, output: rendered };

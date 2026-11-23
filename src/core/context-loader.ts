@@ -11,6 +11,7 @@ import {
   matchesAllowSecretGlob,
   filterFiles,
 } from "./secrets-filter.js";
+import { fetchPrHeadRef, type FetchedPrRef } from "./worktree.js";
 import { EXIT_CODES } from "./exit-codes.js";
 
 export const LOCKFILE_NAMES = new Set([
@@ -173,6 +174,7 @@ export interface LoadedContextResult {
   contextBytes: number;
   blockedFiles: string[];
   omittedFiles: string[];
+  unavailableContextFiles: string[];
 }
 
 export function stripLockfilesFromDiff(
@@ -594,6 +596,8 @@ export interface LoadContextOptions {
   allowSecretFiles?: string[] | undefined;
   ignorePatterns?: string[] | undefined;
   gitRev?: string | undefined;
+  prNumber?: string | undefined;
+  patchOrStdinTarget?: boolean | undefined;
   strictExplicitFiles?: boolean | undefined;
 }
 
@@ -612,6 +616,7 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
       contextBytes: 0,
       blockedFiles: [],
       omittedFiles: [],
+      unavailableContextFiles: [],
     };
   }
 
@@ -694,75 +699,117 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
   let totalBytes = 0;
   const attachedFiles: string[] = [];
   const textBlocks: string[] = [];
+  const unavailableContextFiles: string[] = [];
 
-  for (const relPath of allowed) {
-    const isExplicit = explicitFiles.has(relPath);
-    try {
-      let buf: Buffer | undefined;
+  let activeRev = options.gitRev;
+  let prFetchAttempted = false;
+  let fetchedPrRef: FetchedPrRef | undefined;
 
-      if (options.gitRev !== undefined) {
-        try {
-          buf = execFileSync("git", ["show", `${options.gitRev}:${relPath}`], {
-            cwd: gitRoot,
-            maxBuffer: MAX_GIT_BUFFER,
-            stdio: ["ignore", "pipe", "pipe"],
-          });
-        } catch {
-          // Fall through if revision object isn't present locally (Stage 2 tightens gitRev isolation)
-        }
-      }
+  try {
+    for (const relPath of allowed) {
+      const isExplicit = explicitFiles.has(relPath);
+      try {
+        let buf: Buffer | undefined;
 
-      if (!buf) {
-        const safePath = resolveSafeRepoFile(gitRoot, relPath);
-        if (!safePath) {
-          if (isExplicit && options.strictExplicitFiles) {
-            throw new CliError(
-              "invalid-argument",
-              `Explicit -f context file not found: '${relPath}'.`,
-              EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
-            );
+        if (activeRev !== undefined) {
+          const readRev = (rev: string): Buffer | undefined => {
+            try {
+              return execFileSync("git", ["show", `${rev}:${relPath}`], {
+                cwd: gitRoot,
+                maxBuffer: MAX_GIT_BUFFER,
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+            } catch {
+              return undefined;
+            }
+          };
+
+          buf = readRev(activeRev);
+          if (!buf && options.prNumber && !prFetchAttempted) {
+            prFetchAttempted = true;
+            try {
+              fetchedPrRef = fetchPrHeadRef(gitRoot, options.prNumber, options.gitRev || undefined);
+              activeRev = fetchedPrRef.tempRef;
+              buf = readRev(activeRev);
+            } catch {
+              // Offline or unreachable remote: leave unavailable instead of leaking working tree
+            }
           }
+
+          // Strict revision isolation: NEVER fall back to host disk when gitRev is set
+          if (!buf) {
+            if (isExplicit && options.strictExplicitFiles) {
+              throw new CliError(
+                "invalid-argument",
+                `Explicit -f context file '${relPath}' not found at target git revision.`,
+                EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+              );
+            }
+            unavailableContextFiles.push(relPath);
+            omittedFiles.push(relPath);
+            continue;
+          }
+        } else {
+          if (options.patchOrStdinTarget && !isExplicit) {
+            unavailableContextFiles.push(relPath);
+            omittedFiles.push(relPath);
+            continue;
+          }
+          const safePath = resolveSafeRepoFile(gitRoot, relPath);
+          if (!safePath) {
+            if (isExplicit && options.strictExplicitFiles) {
+              throw new CliError(
+                "invalid-argument",
+                `Explicit -f context file not found: '${relPath}'.`,
+                EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+              );
+            }
+            continue;
+          }
+          const stat = fs.lstatSync(safePath);
+          const remaining = maxBytes - totalBytes;
+          if (stat.size > remaining && remaining <= 200) {
+            omittedFiles.push(relPath);
+            break;
+          }
+          buf = fs.readFileSync(safePath);
+        }
+
+        if (isBinaryContent(buf)) {
+          omittedFiles.push(relPath);
           continue;
         }
-        const stat = fs.lstatSync(safePath);
-        const remaining = maxBytes - totalBytes;
-        if (stat.size > remaining && remaining <= 200) {
-          omittedFiles.push(relPath);
+
+        if (totalBytes + buf.length > maxBytes) {
+          const available = Math.max(0, maxBytes - totalBytes);
+          const label = displayPathMap.get(relPath) ?? relPath;
+          if (available > 200) {
+            const slice = truncateUtf8Buffer(buf, available);
+            textBlocks.push(
+              `--- File: ${label} (truncated) ---\n${slice.toString("utf8")}\n... [content truncated]`,
+            );
+            attachedFiles.push(label);
+            totalBytes += slice.length;
+          } else {
+            omittedFiles.push(relPath);
+          }
           break;
         }
-        buf = fs.readFileSync(safePath);
-      }
 
-      if (isBinaryContent(buf)) {
-        omittedFiles.push(relPath);
-        continue;
-      }
-
-      if (totalBytes + buf.length > maxBytes) {
-        const available = Math.max(0, maxBytes - totalBytes);
         const label = displayPathMap.get(relPath) ?? relPath;
-        if (available > 200) {
-          const slice = truncateUtf8Buffer(buf, available);
-          textBlocks.push(
-            `--- File: ${label} (truncated) ---\n${slice.toString("utf8")}\n... [content truncated]`,
-          );
-          attachedFiles.push(label);
-          totalBytes += slice.length;
-        } else {
-          omittedFiles.push(relPath);
+        totalBytes += buf.length;
+        attachedFiles.push(label);
+        textBlocks.push(`--- File: ${label} ---\n${buf.toString("utf8")}`);
+      } catch (err) {
+        if (err instanceof CliError) {
+          throw err;
         }
-        break;
+        // Skip unreadable
       }
-
-      const label = displayPathMap.get(relPath) ?? relPath;
-      totalBytes += buf.length;
-      attachedFiles.push(label);
-      textBlocks.push(`--- File: ${label} ---\n${buf.toString("utf8")}`);
-    } catch (err) {
-      if (err instanceof CliError) {
-        throw err;
-      }
-      // Skip unreadable
+    }
+  } finally {
+    if (fetchedPrRef) {
+      fetchedPrRef.cleanupRef();
     }
   }
 
@@ -772,5 +819,6 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
     contextBytes: totalBytes,
     blockedFiles: Array.from(new Set(blockedSecrets)),
     omittedFiles: Array.from(new Set(omittedFiles)),
+    unavailableContextFiles: Array.from(new Set(unavailableContextFiles)),
   };
 }

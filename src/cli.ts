@@ -8,16 +8,23 @@ import {
 import { EXIT_CODES } from "./core/exit-codes.js";
 
 const abortController = new AbortController();
+let signalCount = 0;
 
-const handleSignal = (exitCode: number) => {
-  abortController.abort(new Error("Interrupted by signal"));
+const handleSignal = (signalName: "SIGINT" | "SIGTERM", exitCode: number) => {
+  signalCount++;
+  if (signalCount > 1) {
+    process.exit(exitCode);
+  }
+  const err = new Error(`Interrupted by ${signalName}`);
+  (err as { signalName?: string }).signalName = signalName;
+  abortController.abort(err);
   process.exitCode = exitCode;
-  // Allow grace period for worktree/child-process cleanup before forced exit
-  setTimeout(() => process.exit(exitCode), 750).unref();
+  // Allow sufficient grace (>= 750ms) for killTree POSIX 500ms escalation, worktree cleanup & partial ledger flush
+  setTimeout(() => process.exit(exitCode), 1500).unref();
 };
 
-process.on("SIGINT", () => handleSignal(EXIT_CODES.SIGINT));
-process.on("SIGTERM", () => handleSignal(EXIT_CODES.SIGTERM));
+process.on("SIGINT", () => handleSignal("SIGINT", EXIT_CODES.SIGINT));
+process.on("SIGTERM", () => handleSignal("SIGTERM", EXIT_CODES.SIGTERM));
 
 const argv = process.argv.slice(2);
 main(argv, { signal: abortController.signal }).then(

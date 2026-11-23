@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { EXIT_CODES, type ExitCode } from "./exit-codes.js";
+import { getBundledSkillPath, getPackageVersion } from "./package-meta.js";
 
 export type InstallTarget = "claude" | "codex" | "antigravity" | "print";
 export type InstallScope = "user" | "project";
@@ -20,16 +20,12 @@ export interface SkillDeps {
 }
 
 export function getBundledSkillContent(): string {
-  const candidates = [
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../SKILL.md"),
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../SKILL.md"),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) {
-      return fs.readFileSync(c, "utf8");
-    }
+  const skillPath = getBundledSkillPath();
+  if (!fs.existsSync(skillPath)) {
+    throw new Error("Could not locate bundled SKILL.md file.");
   }
-  throw new Error("Could not locate bundled SKILL.md file.");
+  const raw = fs.readFileSync(skillPath, "utf8");
+  return raw.replaceAll("dissent-cli@<version>", `dissent-cli@${getPackageVersion()}`);
 }
 
 export function runSkill(

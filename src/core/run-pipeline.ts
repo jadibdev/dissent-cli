@@ -41,10 +41,12 @@ import {
 import { checkWitnessConsistency, type ConsistencyWarning } from "./consistency.js";
 import {
   computeStatusAndExitCode,
+  resolveRunOutcome,
   EXIT_CODES,
   type CliStatus,
   type ExitCode,
 } from "./exit-codes.js";
+import { buildErrorEnvelope, type CliErrorCode } from "./errors.js";
 import type { RepoConfig } from "./config.js";
 
 export interface CommonHandlerDeps {
@@ -54,6 +56,7 @@ export interface CommonHandlerDeps {
   stderr?: ((msg: string) => void) | undefined;
   modelResolverDeps?: ModelResolverDeps | undefined;
   customCorroborate?: typeof corroborate | undefined;
+  onJsonEmitted?: (() => void) | undefined;
 }
 
 export interface ReviewOptions {
@@ -163,6 +166,7 @@ export interface CliEnvelope {
   ledger?: unknown;
   adjudication?: unknown;
   rendered?: string | undefined;
+  error?: { code: CliErrorCode; message: string } | undefined;
 }
 
 export interface HandlerResult {
@@ -179,11 +183,18 @@ export interface PipelineRuntime {
   writeOut: (msg: string) => void;
   writeErr: (msg: string) => void;
   deps: CommonHandlerDeps;
+  format: "text" | "json";
+  gating: boolean;
+  configOverrides: string[] | undefined;
+  jsonEmitted: boolean;
 }
 
 export type StageResult<T> =
   | { ok: true; value: T }
-  | { ok: false; failure: { exitCode: ExitCode; output: string } };
+  | {
+      ok: false;
+      failure: { exitCode: ExitCode; output: string; envelope?: CliEnvelope | undefined };
+    };
 
 export interface PipelinePolicy {
   mode: PipelineMode;
@@ -281,103 +292,240 @@ export interface AdjudicateStageState {
   evidenceList: Evidence[];
 }
 
+function emitJsonEnvelope(runtime: PipelineRuntime, envelope: CliEnvelope): string {
+  const rendered = JSON.stringify(envelope, null, 2);
+  runtime.writeOut(rendered + "\n");
+  runtime.jsonEmitted = true;
+  runtime.deps.onJsonEmitted?.();
+  return rendered;
+}
+
 function fail(
   runtime: PipelineRuntime,
   errMsg: string,
   output: string,
   exitCode: ExitCode = EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
-): { ok: false; failure: { exitCode: ExitCode; output: string } } {
+  code: CliErrorCode = "invalid-argument",
+): {
+  ok: false;
+  failure: { exitCode: ExitCode; output: string; envelope?: CliEnvelope | undefined };
+} {
   runtime.writeErr(errMsg);
+  if (runtime.format === "json") {
+    const cleanMessage = errMsg.trim().replace(/^Error:\s*/i, "");
+    const envelope = buildErrorEnvelope({
+      exitCode,
+      gating: runtime.gating,
+      code,
+      message: cleanMessage || output,
+      configOverrides: runtime.configOverrides,
+    }) as unknown as CliEnvelope;
+    const rendered = emitJsonEnvelope(runtime, envelope);
+    return { ok: false, failure: { exitCode, output: rendered, envelope } };
+  }
   return { ok: false, failure: { exitCode, output } };
 }
 
-export function createPipelineRuntime(deps: CommonHandlerDeps = {}): PipelineRuntime {
+export function createPipelineRuntime(
+  deps: CommonHandlerDeps = {},
+  initial: {
+    format?: "text" | "json" | undefined;
+    gating?: boolean | undefined;
+    configOverrides?: string[] | undefined;
+  } = {},
+): PipelineRuntime {
   return {
     cwd: deps.cwd ?? process.cwd(),
     writeOut: deps.stdout ?? ((m: string) => process.stdout.write(m)),
     writeErr: deps.stderr ?? ((m: string) => process.stderr.write(m)),
     deps,
+    format: initial.format ?? "text",
+    gating: initial.gating ?? true,
+    configOverrides: initial.configOverrides,
+    jsonEmitted: false,
   };
 }
+
+const VALID_FORMATS = new Set(["text", "json"]);
+const VALID_FAIL_ON = new Set(["clear", "warnings", "review-required"]);
+const VALID_CONTEXT_MODES = new Set(["changed-files", "diff-only"]);
 
 export function resolvePolicy(
   mode: PipelineMode,
   options: ReviewOptions | AskOptions | AdjudicateOptions,
-): PipelinePolicy {
+  runtime: PipelineRuntime,
+): StageResult<PipelinePolicy> {
   if (mode === "review") {
     const rev = options as ReviewOptions;
+    const rawFormat = rev.format ?? rev.repoConfig?.format ?? "text";
+    if (!VALID_FORMATS.has(rawFormat)) {
+      return fail(
+        runtime,
+        `Error: Invalid --format '${String(rawFormat)}'. Expected 'text' or 'json'.\n`,
+        "Invalid format",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+    runtime.format = rawFormat as "text" | "json";
+    runtime.gating = true;
+    runtime.configOverrides = rev.configOverrides;
+
+    const rawContextMode = rev.contextMode ?? "changed-files";
+    if (!VALID_CONTEXT_MODES.has(rawContextMode)) {
+      return fail(
+        runtime,
+        `Error: Invalid --context-mode '${String(rawContextMode)}'. Expected 'changed-files' or 'diff-only'.\n`,
+        "Invalid context mode",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+
+    const rawFailOn = rev.failOn ?? rev.repoConfig?.failOn ?? "review-required";
+    if (!VALID_FAIL_ON.has(rawFailOn)) {
+      return fail(
+        runtime,
+        `Error: Invalid --fail-on '${String(rawFailOn)}'. Expected 'clear', 'warnings', or 'review-required'.\n`,
+        "Invalid fail-on threshold",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+
+    if (rev.pr !== undefined && !/^[1-9]\d*$/.test(String(rev.pr).trim())) {
+      return fail(
+        runtime,
+        `Error: Invalid PR number '${rev.pr}': must be a positive integer.\n`,
+        "Invalid PR number",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+
     return {
-      mode,
-      gating: true,
-      blind: true,
-      format: rev.format === "json" || rev.repoConfig?.format === "json" ? "json" : "text",
-      failOn: rev.failOn ?? rev.repoConfig?.failOn ?? "review-required",
-      noEpistemicExit: Boolean(rev.noEpistemicExit),
-      strictFillRequired: rev.strictFillRequired,
-      strictCoverage: rev.strictCoverage,
-      timeoutMs: rev.timeout ?? rev.repoConfig?.timeout ?? 180_000,
-      maxRetries: rev.maxRetries ?? rev.repoConfig?.maxRetries ?? 0,
-      maxConcurrency: rev.maxConcurrency ?? rev.repoConfig?.maxConcurrency ?? 4,
-      maxOutputTokens: rev.maxOutputTokens ?? rev.repoConfig?.maxOutputTokens,
-      escalateOnReview: true,
-      quiet: Boolean(rev.quiet),
-      allowTruncate: Boolean(rev.allowTruncate),
-      dryRun: Boolean(rev.dryRun),
-      worktree: Boolean(rev.worktree),
-      saveLedger: rev.saveLedger,
-      requireOfflineReceipt: false,
-      configOverrides: rev.configOverrides,
+      ok: true,
+      value: {
+        mode,
+        gating: true,
+        blind: true,
+        format: runtime.format,
+        failOn: rawFailOn as "clear" | "warnings" | "review-required",
+        noEpistemicExit: Boolean(rev.noEpistemicExit),
+        strictFillRequired: rev.strictFillRequired,
+        strictCoverage: rev.strictCoverage,
+        timeoutMs: rev.timeout ?? rev.repoConfig?.timeout ?? 180_000,
+        maxRetries: rev.maxRetries ?? rev.repoConfig?.maxRetries ?? 0,
+        maxConcurrency: rev.maxConcurrency ?? rev.repoConfig?.maxConcurrency ?? 4,
+        maxOutputTokens: rev.maxOutputTokens ?? rev.repoConfig?.maxOutputTokens,
+        escalateOnReview: true,
+        quiet: Boolean(rev.quiet),
+        allowTruncate: Boolean(rev.allowTruncate),
+        dryRun: Boolean(rev.dryRun),
+        worktree: Boolean(rev.worktree),
+        saveLedger: rev.saveLedger,
+        requireOfflineReceipt: false,
+        configOverrides: rev.configOverrides,
+      },
     };
   }
 
   if (mode === "ask") {
     const ask = options as AskOptions;
+    const rawFormat = ask.format ?? ask.repoConfig?.format ?? "text";
+    if (!VALID_FORMATS.has(rawFormat)) {
+      return fail(
+        runtime,
+        `Error: Invalid --format '${String(rawFormat)}'. Expected 'text' or 'json'.\n`,
+        "Invalid format",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+    runtime.format = rawFormat as "text" | "json";
+    runtime.gating = false;
+    runtime.configOverrides = ask.configOverrides;
+
+    if (
+      ask.cmdTimeout !== undefined &&
+      (typeof ask.cmdTimeout !== "number" ||
+        !Number.isSafeInteger(ask.cmdTimeout) ||
+        ask.cmdTimeout <= 0)
+    ) {
+      return fail(
+        runtime,
+        `Error: Invalid --cmd-timeout '${String(ask.cmdTimeout)}': expected a positive integer.\n`,
+        "Invalid cmd timeout",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+
     return {
-      mode,
-      gating: false,
-      blind: false,
-      format: ask.format === "json" || ask.repoConfig?.format === "json" ? "json" : "text",
-      failOn: "review-required",
-      noEpistemicExit: false,
-      strictFillRequired: ask.strictFillRequired,
-      strictCoverage: ask.strictCoverage,
-      timeoutMs: ask.timeout ?? ask.repoConfig?.timeout ?? 180_000,
-      maxRetries: ask.maxRetries ?? ask.repoConfig?.maxRetries ?? 0,
-      maxConcurrency: ask.maxConcurrency ?? ask.repoConfig?.maxConcurrency ?? 4,
-      maxOutputTokens: ask.maxOutputTokens ?? ask.repoConfig?.maxOutputTokens,
-      escalateOnReview: false,
-      quiet: Boolean(ask.quiet),
-      allowTruncate: false,
-      dryRun: Boolean(ask.dryRun),
-      worktree: false,
-      saveLedger: undefined,
-      requireOfflineReceipt: false,
-      configOverrides: ask.configOverrides,
+      ok: true,
+      value: {
+        mode,
+        gating: false,
+        blind: false,
+        format: runtime.format,
+        failOn: "review-required",
+        noEpistemicExit: false,
+        strictFillRequired: ask.strictFillRequired,
+        strictCoverage: ask.strictCoverage,
+        timeoutMs: ask.timeout ?? ask.repoConfig?.timeout ?? 180_000,
+        maxRetries: ask.maxRetries ?? ask.repoConfig?.maxRetries ?? 0,
+        maxConcurrency: ask.maxConcurrency ?? ask.repoConfig?.maxConcurrency ?? 4,
+        maxOutputTokens: ask.maxOutputTokens ?? ask.repoConfig?.maxOutputTokens,
+        escalateOnReview: false,
+        quiet: Boolean(ask.quiet),
+        allowTruncate: false,
+        dryRun: Boolean(ask.dryRun),
+        worktree: false,
+        saveLedger: undefined,
+        requireOfflineReceipt: false,
+        configOverrides: ask.configOverrides,
+      },
     };
   }
 
   const adj = options as AdjudicateOptions;
+  const rawFormat = adj.format ?? "text";
+  if (!VALID_FORMATS.has(rawFormat)) {
+    return fail(
+      runtime,
+      `Error: Invalid --format '${String(rawFormat)}'. Expected 'text' or 'json'.\n`,
+      "Invalid format",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "invalid-argument",
+    );
+  }
+  runtime.format = rawFormat as "text" | "json";
+  runtime.gating = true;
+
   return {
-    mode,
-    gating: true,
-    blind: true,
-    format: adj.format === "json" ? "json" : "text",
-    failOn: "review-required",
-    noEpistemicExit: Boolean(adj.noEpistemicExit),
-    strictFillRequired: undefined,
-    strictCoverage: undefined,
-    timeoutMs: 180_000,
-    maxRetries: 0,
-    maxConcurrency: 4,
-    maxOutputTokens: undefined,
-    escalateOnReview: adj.escalateOnReview ?? true,
-    quiet: Boolean(adj.quiet),
-    allowTruncate: false,
-    dryRun: false,
-    worktree: false,
-    saveLedger: undefined,
-    requireOfflineReceipt: Boolean(adj.requireOfflineReceipt),
-    configOverrides: undefined,
+    ok: true,
+    value: {
+      mode,
+      gating: true,
+      blind: true,
+      format: runtime.format,
+      failOn: "review-required",
+      noEpistemicExit: Boolean(adj.noEpistemicExit),
+      strictFillRequired: undefined,
+      strictCoverage: undefined,
+      timeoutMs: 180_000,
+      maxRetries: 0,
+      maxConcurrency: 4,
+      maxOutputTokens: undefined,
+      escalateOnReview: adj.escalateOnReview ?? true,
+      quiet: Boolean(adj.quiet),
+      allowTruncate: false,
+      dryRun: false,
+      worktree: false,
+      saveLedger: undefined,
+      requireOfflineReceipt: Boolean(adj.requireOfflineReceipt),
+      configOverrides: undefined,
+    },
   };
 }
 
@@ -408,6 +556,8 @@ export async function resolveInput(
         runtime,
         `Error: Mutually exclusive diff targets specified: ${targetFlags.join(", ")}\n`,
         "Mutually exclusive diff targets",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "mutually-exclusive-target",
       );
     }
 
@@ -417,6 +567,8 @@ export async function resolveInput(
           runtime,
           `Error: Cannot run --check against external or patch diffs (${targetFlags.join(", ")}) without an isolated worktree checkout. Pass --worktree to run in a temporary worktree.\n`,
           "Invalid --check target",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "check-target-unsafe",
         );
       }
       if (rev.staged && !rev.worktree) {
@@ -427,6 +579,8 @@ export async function resolveInput(
             runtime,
             "Error: Cannot run --check on --staged with unstaged working-tree modifications without --worktree. Stash/commit unstaged changes or pass --worktree.\n",
             "Dirty working tree for --staged --check",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "check-target-unsafe",
           );
         }
       }
@@ -450,6 +604,8 @@ export async function resolveInput(
         runtime,
         `Error loading diff: ${err instanceof Error ? err.message : String(err)}\n`,
         "Diff load error",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "diff-load-error",
       );
     }
 
@@ -458,6 +614,8 @@ export async function resolveInput(
         runtime,
         "Error: No reviewable changes found in target diff after secret/lockfile filtering.\n",
         "No reviewable changes",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "empty-diff",
       );
     }
 
@@ -465,14 +623,39 @@ export async function resolveInput(
       runtime.writeErr(
         `Error: Diff size (${diffRes.meta.reviewedBytes} bytes) exceeds maximum limit. Truncated without --allow-truncate.\n`,
       );
-      const { exitCode } = computeStatusAndExitCode({
+      const { status, exitCode } = resolveRunOutcome(
+        { kind: "truncated" },
+        { noEpistemicExit: rev.noEpistemicExit },
+      );
+      const truncatedEnvelope: CliEnvelope = {
+        protocol: "dissent-cli/1",
+        exitCode,
+        status,
         gating: true,
-        answeredCount: 0,
-        totalWitnesses: 0,
-        truncatedDiff: true,
-        noEpistemicExit: rev.noEpistemicExit,
-      });
-      return { ok: false, failure: { exitCode, output: "Diff truncated" } };
+        blind: true,
+        diff: diffRes.meta,
+        blockedFiles: diffRes.meta.blockedFiles,
+        ...(policy.configOverrides && policy.configOverrides.length > 0
+          ? { configOverrides: policy.configOverrides }
+          : {}),
+        ledger: null,
+      };
+      if (policy.saveLedger) {
+        const savePath = path.resolve(runtime.cwd, policy.saveLedger);
+        fs.mkdirSync(path.dirname(savePath), { recursive: true });
+        fs.writeFileSync(savePath, JSON.stringify(truncatedEnvelope, null, 2), "utf8");
+      }
+      if (policy.format === "json") {
+        const rendered = emitJsonEnvelope(runtime, truncatedEnvelope);
+        return {
+          ok: false,
+          failure: { exitCode, envelope: truncatedEnvelope, output: rendered },
+        };
+      }
+      return {
+        ok: false,
+        failure: { exitCode, envelope: truncatedEnvelope, output: "Diff truncated" },
+      };
     }
 
     const contextRes = loadContext({
@@ -511,7 +694,13 @@ export async function resolveInput(
     }
 
     if (!questionText.trim()) {
-      return fail(runtime, "Error: No question prompt provided.\n", "No question provided");
+      return fail(
+        runtime,
+        "Error: No question prompt provided.\n",
+        "No question provided",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
     }
 
     let cmdContext = "";
@@ -552,6 +741,8 @@ export async function resolveInput(
       runtime,
       "Error: Cannot use --require-offline-receipt with local --check (local checks do not mint offline-verification-v1 receipts).\n",
       "Incompatible options: --require-offline-receipt with --check",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "invalid-argument",
     );
   }
 
@@ -561,6 +752,8 @@ export async function resolveInput(
       runtime,
       `Error: Ledger file not found at '${fullLedgerPath}'.\n`,
       "Ledger file not found",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "ledger-not-found",
     );
   }
 
@@ -591,6 +784,8 @@ export async function resolveInput(
       runtime,
       `Error parsing ledger file: ${err instanceof Error ? err.message : String(err)}\n`,
       "Invalid ledger JSON",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "ledger-invalid",
     );
   }
 
@@ -599,6 +794,8 @@ export async function resolveInput(
       runtime,
       "Error: Provided file is not a valid Dissent ledger.\n",
       "Invalid Dissent ledger format",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "ledger-invalid",
     );
   }
 
@@ -644,6 +841,8 @@ export function resolveSchemaPresetForAdjudication(
           runtime,
           `Error loading envelope preset '${presetSpec}' for gate evaluation: ${err instanceof Error ? err.message : String(err)}\n`,
           "Envelope preset unavailable",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "preset-error",
         );
       }
       if (
@@ -654,6 +853,8 @@ export function resolveSchemaPresetForAdjudication(
           runtime,
           `Error: Envelope preset '${presetSpec}' schemaHash mismatch (expected ${input.envelopePreset.schemaHash}, got ${resolvedPreset.schemaHash}).\n`,
           "Envelope preset schemaHash mismatch",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "preset-error",
         );
       }
       gateRule = resolvedPreset.gate ?? null;
@@ -663,6 +864,8 @@ export function resolveSchemaPresetForAdjudication(
           runtime,
           "Error: Envelope has no preset metadata for verdict gate evaluation. Pass --preset <name>.\n",
           "Missing preset for gate evaluation",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "preset-error",
         );
       }
       try {
@@ -672,6 +875,8 @@ export function resolveSchemaPresetForAdjudication(
           runtime,
           `Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`,
           "Preset error",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "preset-error",
         );
       }
       presetMeta = {
@@ -688,6 +893,8 @@ export function resolveSchemaPresetForAdjudication(
         runtime,
         "Error: Raw ledger has no preset metadata for verdict gate evaluation. Pass --preset <name> or provide a dissent-cli/1 envelope.\n",
         "Raw ledger missing preset for gate evaluation",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "preset-error",
       );
     }
     try {
@@ -697,6 +904,8 @@ export function resolveSchemaPresetForAdjudication(
         runtime,
         `Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`,
         "Preset error",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "preset-error",
       );
     }
     presetMeta = {
@@ -751,6 +960,8 @@ export function resolveSchemaPreset(
       runtime,
       `Error loading preset: ${err instanceof Error ? err.message : String(err)}\n`,
       "Preset error",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "preset-error",
     );
   }
 
@@ -771,6 +982,8 @@ export function resolveSchemaPreset(
       runtime,
       `Error loading schema: ${err instanceof Error ? err.message : String(err)}\n`,
       "Schema error",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "schema-invalid",
     );
   }
 
@@ -825,6 +1038,8 @@ export function resolveRoutes(
       runtime,
       `Error resolving models: ${err instanceof Error ? err.message : String(err)}\n`,
       "Model error",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "model-resolution-error",
     );
   }
 
@@ -849,23 +1064,24 @@ export function resolveRoutes(
   if (excludeAuthor && rev.authorModel) {
     if (matchedAuthorRoutes.length === 0) {
       authorExclusionMatched = false;
-      runtime.writeErr(
-        `Warning: Author model '${rev.authorModel}' did not match any requested witness identifiers (${parsedRoutes.map((r) => r.route).join(", ")}).\n`,
-      );
+      const warnMsg = `Warning: Author model '${rev.authorModel}' did not match any requested witness identifiers (${parsedRoutes.map((r) => r.route).join(", ")}).\n`;
       if (rev.strictAuthorMatch) {
-        return {
-          ok: false,
-          failure: {
-            exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
-            output: "Strict author match failed",
-          },
-        };
+        return fail(
+          runtime,
+          warnMsg,
+          "Strict author match failed",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "author-match",
+        );
       }
+      runtime.writeErr(warnMsg);
     } else if (parsedRoutes.length - matchedAuthorRoutes.length < 2) {
       return fail(
         runtime,
         `Error: Author exclusion leaves fewer than 2 witnesses (${parsedRoutes.length - matchedAuthorRoutes.length} remaining). Add more models or disable author exclusion.\n`,
         "Insufficient witnesses after author exclusion",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "quorum-precheck",
       );
     }
   }
@@ -974,6 +1190,8 @@ export async function dispatch(
             runtime,
             `Error loading evidence file '${evPath}': ${err instanceof Error ? err.message : String(err)}\n`,
             "Evidence load error",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "evidence-invalid",
           );
         }
       }
@@ -1003,6 +1221,8 @@ export async function dispatch(
           runtime,
           "Error: --require-offline-receipt requires every evidence item to include a valid receipt.\n",
           "Missing offline receipt",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "evidence-invalid",
         );
       }
     }
@@ -1012,6 +1232,8 @@ export async function dispatch(
         runtime,
         "Error: At least one --evidence file or --check command must be provided for adjudication.\n",
         "No evidence provided",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "evidence-invalid",
       );
     }
 
@@ -1033,10 +1255,16 @@ export async function dispatch(
       runtime.deps.modelResolverDeps,
     );
   } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err);
+    const code: CliErrorCode = /API_KEY|api key|missing.*key/i.test(errText)
+      ? "missing-api-key"
+      : "model-init-error";
     return fail(
       runtime,
-      `Error initializing models: ${err instanceof Error ? err.message : String(err)}\n`,
+      `Error initializing models: ${errText}\n`,
       "Model init error",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      code,
     );
   }
 
@@ -1064,6 +1292,8 @@ export async function dispatch(
           runtime,
           `Error setting up isolated worktree for check: ${err instanceof Error ? err.message : String(err)}\n`,
           "Worktree setup error",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "worktree-error",
         );
       }
     }
@@ -1132,13 +1362,16 @@ export async function dispatch(
 
     ledger = await corroborateFn(corroborateOpts);
   } catch (err) {
-    runtime.writeErr(
-      `Corroborate execution failed: ${err instanceof Error ? err.message : String(err)}\n`,
-    );
     const exitCode = DissentArgumentError.isInstance(err)
       ? EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR
       : EXIT_CODES.ALL_PROVIDERS_FAILED;
-    return { ok: false, failure: { exitCode, output: "Corroborate failed" } };
+    return fail(
+      runtime,
+      `Corroborate execution failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      "Corroborate failed",
+      exitCode,
+      DissentArgumentError.isInstance(err) ? "invalid-argument" : "corroborate-failed",
+    );
   }
 
   const evidenceList: Evidence[] = [];
@@ -1148,7 +1381,17 @@ export async function dispatch(
     }
     if (input.reviewOpts.evidence) {
       for (const evPath of input.reviewOpts.evidence) {
-        evidenceList.push(...loadEvidenceFile(evPath));
+        try {
+          evidenceList.push(...loadEvidenceFile(evPath));
+        } catch (err) {
+          return fail(
+            runtime,
+            `Error loading evidence file '${evPath}': ${err instanceof Error ? err.message : String(err)}\n`,
+            "Evidence load error",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "evidence-invalid",
+          );
+        }
       }
     }
   }
@@ -1180,16 +1423,16 @@ export function analyze(
     if (ledger.independence.excludedWitnesses.length === 0) {
       authorExclusionMatched = false;
       const warnMsg = `Warning: Author model '${routesState.matchedAuthorRoutes.join(", ")}' did not match any requested witness identifiers.\n`;
-      runtime.writeErr(warnMsg);
       if (strictAuthorMatch) {
-        return {
-          ok: false,
-          failure: {
-            exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
-            output: "Strict author match failed",
-          },
-        };
+        return fail(
+          runtime,
+          warnMsg,
+          "Strict author match failed",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "author-match",
+        );
       }
+      runtime.writeErr(warnMsg);
     }
   }
 
@@ -1258,21 +1501,17 @@ export async function runAdjudicationStage(
     ledger.plan.fields as Record<string, unknown>,
   );
   if (validation.unbound.length > 0) {
-    if (runtime.deps.stderr) {
-      const reasons = validation.unbound.map((u) => u.reason).join("; ");
-      runtime.writeErr(`Error: Unbound evidence pointer(s): ${reasons}\n`);
-    } else {
-      for (const u of validation.unbound) {
-        runtime.writeErr(`Error in evidence pointer: ${u.reason}\n`);
-      }
-    }
-    return {
-      ok: false,
-      failure: {
-        exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
-        output: `Unbound evidence pointers: ${validation.unbound.map((u) => u.reason).join("; ")}`,
-      },
-    };
+    const reasons = validation.unbound.map((u) => u.reason).join("; ");
+    const msg = runtime.deps.stderr
+      ? `Error: Unbound evidence pointer(s): ${reasons}\n`
+      : validation.unbound.map((u) => `Error in evidence pointer: ${u.reason}\n`).join("");
+    return fail(
+      runtime,
+      msg,
+      `Unbound evidence pointers: ${reasons}`,
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "evidence-invalid",
+    );
   }
 
   let adjudicationResult: Adjudication;
@@ -1285,6 +1524,8 @@ export async function runAdjudicationStage(
       runtime,
       `Adjudication failed: ${err instanceof Error ? err.message : String(err)}\n`,
       "Adjudication failed",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "adjudicate-failed",
     );
   }
 
@@ -1350,8 +1591,7 @@ export function serialize(
         ledger,
         adjudicationResult ? { adjudication: adjudicationResult } : undefined,
       );
-      rendered = JSON.stringify(envelope, null, 2);
-      runtime.writeOut(rendered + "\n");
+      rendered = emitJsonEnvelope(runtime, envelope);
     } else {
       rendered = formatLedger(
         ledger,
@@ -1405,8 +1645,6 @@ export function serialize(
       contextFiles: input.contextRes.contextFiles,
       contextBytes: input.contextRes.contextBytes,
       blockedFiles: input.contextRes.blockedFiles,
-      authorExclusionMatched: true,
-      consistencyWarnings: [],
       usage: ledger.usage as Record<string, unknown>,
       ledger,
     };
@@ -1414,8 +1652,7 @@ export function serialize(
     let rendered = "";
     if (policy.format === "json") {
       envelope.rendered = formatLedger(ledger);
-      rendered = JSON.stringify(envelope, null, 2);
-      runtime.writeOut(rendered + "\n");
+      rendered = emitJsonEnvelope(runtime, envelope);
     } else {
       rendered = formatLedger(ledger);
       runtime.writeOut(rendered + "\n");
@@ -1443,16 +1680,13 @@ export function serialize(
     blind: true,
     preset: schemaState.presetMeta,
     gate: gateEnvelope,
-    authorExclusionMatched: true,
-    consistencyWarnings: [],
     ledger,
     adjudication: adjRes,
   };
 
   let rendered = "";
   if (policy.format === "json") {
-    rendered = JSON.stringify(envelope, null, 2);
-    runtime.writeOut(rendered + "\n");
+    rendered = emitJsonEnvelope(runtime, envelope);
   } else {
     const gateHeader = gateEnvelope?.blocked
       ? `## Verdict gate: BLOCKED (${gateEnvelope.triggeredBy.join(", ")})\n\n`
@@ -1478,8 +1712,10 @@ export async function runPipeline(
   options: ReviewOptions | AskOptions | AdjudicateOptions,
   deps: CommonHandlerDeps = {},
 ): Promise<HandlerResult> {
-  const runtime = createPipelineRuntime(deps);
-  const policy = resolvePolicy(mode, options);
+  const runtime = createPipelineRuntime(deps, { gating: mode !== "ask" });
+  const policyRes = resolvePolicy(mode, options, runtime);
+  if (!policyRes.ok) return policyRes.failure;
+  const policy = policyRes.value;
 
   const inputRes = await resolveInput(mode, options, policy, runtime);
   if (!inputRes.ok) return inputRes.failure;

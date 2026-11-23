@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { getSchemasDirectory } from "./package-meta.js";
+
+export { getSchemasDirectory };
 
 export interface GateCondition {
   field: string;
@@ -37,18 +39,6 @@ export interface ResolvedPreset {
   promptTemplate: string;
   templateHash: string;
   schemaHash: string;
-}
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-export function getSchemasDirectory(): string {
-  // Check relative to built dist/ or src/ (never fall back to untrusted cwd/schemas)
-  const candidateFromDist = path.resolve(__dirname, "../../schemas");
-  if (fs.existsSync(candidateFromDist)) return candidateFromDist;
-  const candidateFromSrc = path.resolve(__dirname, "../schemas");
-  if (fs.existsSync(candidateFromSrc)) return candidateFromSrc;
-  return candidateFromDist;
 }
 
 export function listAvailablePresets(): string[] {

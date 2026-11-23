@@ -8,6 +8,7 @@ import { type Evidence, type Ledger } from "dissent";
 import { handleReview, handleAsk, type ReviewOptions, type AskOptions } from "./core/handlers.js";
 import { adjudicateStoredRun } from "./core/run-pipeline.js";
 import { loadConfig } from "./core/config.js";
+import { getPackageVersion } from "./core/package-meta.js";
 import { type CliStatus, type ExitCode } from "./core/exit-codes.js";
 import { listAvailablePresets, resolvePreset } from "./core/presets.js";
 
@@ -77,7 +78,7 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
   const server = new McpServer(
     {
       name: "dissent-cli-mcp",
-      version: "0.2.0",
+      version: getPackageVersion(),
     },
     {
       capabilities: {

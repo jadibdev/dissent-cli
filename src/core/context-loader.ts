@@ -279,7 +279,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     rawDiff = fs.readFileSync(path.resolve(cwd, options.patchFile), "utf8");
   } else if (options.pr) {
     target = "pr";
-    if (!/^\d+$/.test(options.pr)) {
+    if (!/^[1-9]\d*$/.test(options.pr.trim())) {
       throw new Error(`Invalid PR number '${options.pr}': must be a positive integer.`);
     }
     rawDiff = execFileSync("gh", ["pr", "diff", options.pr], {

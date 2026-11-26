@@ -156,7 +156,10 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("--no-epistemic-exit", "Suppress epistemic exit code 2 to 0 (never suppresses 4)")
     .option("--max-diff-bytes <bytes>", "Maximum diff bytes before truncation", parsePositiveInt)
     .option("--max-context-bytes <bytes>", "Maximum context files bytes", parsePositiveInt)
-    .option("--allow-truncate", "Allow proceeding with truncated diff without exit 2")
+    .option(
+      "--allow-truncate",
+      "Allow proceeding with a truncated partial diff (caps verdict at review-required, never clear)",
+    )
     .option(
       "--allow-secret-files <glob>",
       "Allow specific secret/binary file glob (repeatable)",

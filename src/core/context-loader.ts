@@ -10,9 +10,25 @@ import {
   isBinaryContent,
   matchesAllowSecretGlob,
   filterFiles,
+  scanContentForSecrets,
+  type SecretContentFinding,
 } from "./secrets-filter.js";
 import { fetchPrHeadRef, type FetchedPrRef } from "./worktree.js";
 import { EXIT_CODES } from "./exit-codes.js";
+
+const HARDENED_GIT_DIFF_PREFIX = [
+  "-c",
+  "core.quotepath=false",
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "diff",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+] as const;
 
 export const LOCKFILE_NAMES = new Set([
   "pnpm-lock.yaml",
@@ -167,16 +183,33 @@ export function extractDiffChunkPaths(chunk: string): string[] {
   return Array.from(paths);
 }
 
+export type OmissionReason =
+  | "budget"
+  | "lockfile"
+  | "secret-path"
+  | "ignore-pattern"
+  | "binary"
+  | "rename-only";
+
+export interface OmittedFileEntry {
+  path: string;
+  reason: OmissionReason;
+  bytes?: number | undefined;
+}
+
 export interface DiffMetadata {
   sha256: string;
   sourceSha256?: string | undefined;
   base?: string | undefined;
   head?: string | undefined;
   target: "working-tree" | "staged" | "base" | "pr" | "patch-file" | "stdin";
+  totalBytes: number;
   reviewedBytes: number;
+  limitBytes: number;
   truncated: boolean;
   untrackedIncluded: boolean;
   omittedFiles: string[];
+  omittedEntries?: OmittedFileEntry[] | undefined;
   blockedFiles: string[];
 }
 
@@ -191,9 +224,12 @@ export interface LoadedContextResult {
   contextText: string;
   contextFiles: string[];
   contextBytes: number;
+  truncated: boolean;
   blockedFiles: string[];
   omittedFiles: string[];
+  omittedEntries: OmittedFileEntry[];
   unavailableContextFiles: string[];
+  secretContentFindings: SecretContentFinding[];
 }
 
 export function stripLockfilesFromDiff(
@@ -202,48 +238,61 @@ export function stripLockfilesFromDiff(
 ): {
   stripped: string;
   omittedFiles: string[];
+  omittedEntries: OmittedFileEntry[];
 } {
   const fileDiffs = diffText.split(/(?=^diff --git )/m);
   const remaining: string[] = [];
   const omittedFiles: string[] = [];
+  const omittedEntries: OmittedFileEntry[] = [];
 
   for (const chunk of fileDiffs) {
     if (!chunk.trim()) continue;
     const chunkPaths = extractDiffChunkPaths(chunk);
+    const chunkBytes = Buffer.byteLength(chunk, "utf8");
     const matchedLockfile = chunkPaths.find((p) => LOCKFILE_NAMES.has(path.posix.basename(p)));
     if (matchedLockfile) {
       omittedFiles.push(matchedLockfile);
+      omittedEntries.push({ path: matchedLockfile, reason: "lockfile", bytes: chunkBytes });
       continue;
     }
     const matchedIgnored = chunkPaths.find((p) => matchesAnyGlob(p, ignorePatterns));
     if (matchedIgnored) {
       omittedFiles.push(matchedIgnored);
+      omittedEntries.push({ path: matchedIgnored, reason: "ignore-pattern", bytes: chunkBytes });
       continue;
     }
     remaining.push(chunk);
   }
 
-  return { stripped: remaining.join(""), omittedFiles };
+  return { stripped: remaining.join(""), omittedFiles, omittedEntries };
 }
 
 export function filterSecretsFromDiff(
   diffText: string,
   allowSecretFiles: string[] = [],
-): { filtered: string; blockedFiles: string[]; binaryOmittedFiles: string[] } {
+): {
+  filtered: string;
+  blockedFiles: string[];
+  binaryOmittedFiles: string[];
+  omittedEntries: OmittedFileEntry[];
+} {
   const fileDiffs = diffText.split(/(?=^diff --git )/m);
   const remaining: string[] = [];
   const blockedFiles: string[] = [];
   const binaryOmittedFiles: string[] = [];
+  const omittedEntries: OmittedFileEntry[] = [];
 
   for (const chunk of fileDiffs) {
     if (!chunk.trim()) continue;
     const chunkPaths = extractDiffChunkPaths(chunk);
+    const chunkBytes = Buffer.byteLength(chunk, "utf8");
 
     const secretPath = chunkPaths.find(
       (p) => isSecretPath(p) && !matchesAllowSecretGlob(p, allowSecretFiles),
     );
     if (secretPath) {
       blockedFiles.push(secretPath);
+      omittedEntries.push({ path: secretPath, reason: "secret-path", bytes: chunkBytes });
       continue;
     }
 
@@ -252,13 +301,14 @@ export function filterSecretsFromDiff(
     );
     if (binPath) {
       binaryOmittedFiles.push(binPath);
+      omittedEntries.push({ path: binPath, reason: "binary", bytes: chunkBytes });
       continue;
     }
 
     remaining.push(chunk);
   }
 
-  return { filtered: remaining.join(""), blockedFiles, binaryOmittedFiles };
+  return { filtered: remaining.join(""), blockedFiles, binaryOmittedFiles, omittedEntries };
 }
 
 export function getUntrackedFilesDiff(
@@ -271,6 +321,7 @@ export function getUntrackedFilesDiff(
   untrackedFiles: string[];
   blockedFiles: string[];
   omittedFiles: string[];
+  omittedEntries: OmittedFileEntry[];
   truncated: boolean;
 } {
   let lsOut: Buffer;
@@ -286,6 +337,7 @@ export function getUntrackedFilesDiff(
       untrackedFiles: [],
       blockedFiles: [],
       omittedFiles: [],
+      omittedEntries: [],
       truncated: false,
     };
   }
@@ -298,6 +350,7 @@ export function getUntrackedFilesDiff(
   const untrackedFiles: string[] = [];
   const blockedFiles: string[] = [];
   const omittedFiles: string[] = [];
+  const omittedEntries: OmittedFileEntry[] = [];
   let diffText = "";
   let totalBytes = 0;
   let truncated = false;
@@ -308,16 +361,19 @@ export function getUntrackedFilesDiff(
 
     if (matchesAnyGlob(filePath, ignorePatterns)) {
       omittedFiles.push(filePath);
+      omittedEntries.push({ path: filePath, reason: "ignore-pattern" });
       continue;
     }
 
     const isAllowed = matchesAllowSecretGlob(filePath, allowSecretFiles);
     if (!isAllowed && isSecretPath(filePath)) {
       blockedFiles.push(filePath);
+      omittedEntries.push({ path: filePath, reason: "secret-path" });
       continue;
     }
     if (!isAllowed && isBinaryPath(filePath)) {
       omittedFiles.push(filePath);
+      omittedEntries.push({ path: filePath, reason: "binary" });
       continue;
     }
 
@@ -326,11 +382,13 @@ export function getUntrackedFilesDiff(
       if (stat.isDirectory() || stat.isSymbolicLink()) continue;
       if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
         omittedFiles.push(filePath);
+        omittedEntries.push({ path: filePath, reason: "budget", bytes: stat.size });
         truncated = true;
         continue;
       }
       if (totalBytes + stat.size > maxUntrackedTotalBytes) {
         omittedFiles.push(filePath);
+        omittedEntries.push({ path: filePath, reason: "budget", bytes: stat.size });
         truncated = true;
         break;
       }
@@ -338,6 +396,7 @@ export function getUntrackedFilesDiff(
       const buf = fs.readFileSync(safePath);
       if (isBinaryContent(buf)) {
         omittedFiles.push(filePath);
+        omittedEntries.push({ path: filePath, reason: "binary", bytes: buf.length });
         continue;
       }
       const text = buf.toString("utf8");
@@ -358,7 +417,7 @@ export function getUntrackedFilesDiff(
     }
   }
 
-  return { diffText, untrackedFiles, blockedFiles, omittedFiles, truncated };
+  return { diffText, untrackedFiles, blockedFiles, omittedFiles, omittedEntries, truncated };
 }
 
 export function extractChangedFilesFromDiff(diffText: string): string[] {
@@ -398,6 +457,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   let untrackedTruncated = false;
   let untrackedBlocked: string[] = [];
   let untrackedOmitted: string[] = [];
+  let untrackedOmittedEntries: OmittedFileEntry[] = [];
   let baseSha: string | undefined = options.base;
   let headSha: string | undefined;
 
@@ -486,7 +546,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     } catch {
       throw new Error(`Invalid or unknown base ref '${options.base}'.`);
     }
-    rawDiff = execFileSync("git", ["diff", `${options.base}...HEAD`], {
+    rawDiff = execFileSync("git", [...HARDENED_GIT_DIFF_PREFIX, `${options.base}...HEAD`], {
       cwd: gitRoot,
       maxBuffer: MAX_GIT_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
@@ -495,7 +555,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     headSha = tryRevParse("HEAD");
   } else if (options.staged) {
     target = "staged";
-    rawDiff = execFileSync("git", ["diff", "--cached"], {
+    rawDiff = execFileSync("git", [...HARDENED_GIT_DIFF_PREFIX, "--cached"], {
       cwd: gitRoot,
       maxBuffer: MAX_GIT_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
@@ -505,7 +565,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   } else {
     target = "working-tree";
     try {
-      rawDiff = execFileSync("git", ["diff", "HEAD"], {
+      rawDiff = execFileSync("git", [...HARDENED_GIT_DIFF_PREFIX, "HEAD"], {
         cwd: gitRoot,
         maxBuffer: MAX_GIT_BUFFER,
         stdio: ["ignore", "pipe", "pipe"],
@@ -535,6 +595,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     }
     untrackedBlocked = untracked.blockedFiles;
     untrackedOmitted = untracked.omittedFiles;
+    untrackedOmittedEntries = untracked.omittedEntries;
   }
 
   const sourceSha256 = crypto.createHash("sha256").update(rawDiff).digest("hex");
@@ -544,19 +605,23 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     filtered: noSecretsDiff,
     blockedFiles: diffSecretBlocked,
     binaryOmittedFiles,
+    omittedEntries: secretAndBinaryOmittedEntries,
   } = filterSecretsFromDiff(rawDiff, allowSecretFiles);
   const blockedFiles = Array.from(new Set([...diffSecretBlocked, ...untrackedBlocked]));
 
   // 2. Strip lockfiles & trusted ignorePatterns
   let diffClean = noSecretsDiff;
   let omittedFiles: string[] = [...binaryOmittedFiles, ...untrackedOmitted];
+  const omittedEntries: OmittedFileEntry[] = [
+    ...secretAndBinaryOmittedEntries,
+    ...untrackedOmittedEntries,
+  ];
   if (!options.includeLockfiles) {
     const lockResult = stripLockfilesFromDiff(noSecretsDiff, ignorePatterns);
     diffClean = lockResult.stripped;
     omittedFiles = Array.from(new Set([...omittedFiles, ...lockResult.omittedFiles]));
+    omittedEntries.push(...lockResult.omittedEntries);
   } else if (ignorePatterns.length > 0) {
-    const ignoreResult = stripLockfilesFromDiff("", []);
-    void ignoreResult;
     const chunks = noSecretsDiff.split(/(?=^diff --git )/m);
     const kept: string[] = [];
     for (const chunk of chunks) {
@@ -564,6 +629,11 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
       const hit = extractDiffChunkPaths(chunk).find((p) => matchesAnyGlob(p, ignorePatterns));
       if (hit) {
         omittedFiles.push(hit);
+        omittedEntries.push({
+          path: hit,
+          reason: "ignore-pattern",
+          bytes: Buffer.byteLength(chunk, "utf8"),
+        });
       } else {
         kept.push(chunk);
       }
@@ -572,18 +642,69 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     omittedFiles = Array.from(new Set(omittedFiles));
   }
 
-  // 3. Measure against maxDiffBytes & truncate UTF-8 cleanly
-  const reviewedBytes = Buffer.byteLength(diffClean, "utf8");
+  // 3. Measure against maxDiffBytes & truncate on diff --git file boundaries
+  const totalBytes = Buffer.byteLength(diffClean, "utf8");
   let truncated = untrackedTruncated;
   let finalText = diffClean;
 
-  if (reviewedBytes > maxDiffBytes) {
+  if (totalBytes > maxDiffBytes) {
     truncated = true;
-    const buf = Buffer.from(diffClean, "utf8");
-    const safeSlice = truncateUtf8Buffer(buf, maxDiffBytes);
-    finalText = `${safeSlice.toString("utf8")}\n... [diff truncated: exceeded ${maxDiffBytes} bytes]`;
+    const chunks = diffClean.split(/(?=^diff --git )/m).filter((c) => c.trim().length > 0);
+    if (chunks.length > 0 && /^diff --git /m.test(chunks[0]!)) {
+      const keptChunks: string[] = [];
+      let usedBytes = 0;
+      let cutIndex = chunks.length;
+
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i]!;
+        const chunkBytes = Buffer.byteLength(chunk, "utf8");
+        if (usedBytes + chunkBytes <= maxDiffBytes) {
+          keptChunks.push(chunk);
+          usedBytes += chunkBytes;
+        } else {
+          cutIndex = i;
+          break;
+        }
+      }
+
+      if (keptChunks.length === 0) {
+        // Send nothing of a diff --git chunk that alone exceeds maxDiffBytes;
+        // never present a chopped partial file as reviewed or let loadContext re-attach it.
+        finalText = "";
+        cutIndex = 0;
+      } else {
+        finalText = keptChunks.join("");
+      }
+
+      for (let i = cutIndex; i < chunks.length; i++) {
+        const chunk = chunks[i]!;
+        const chunkBytes = Buffer.byteLength(chunk, "utf8");
+        const chunkPaths = extractDiffChunkPaths(chunk);
+        const omittedPath = chunkPaths[chunkPaths.length - 1] ?? chunkPaths[0] ?? `<chunk-${i}>`;
+        omittedFiles.push(omittedPath);
+        omittedEntries.push({
+          path: omittedPath,
+          reason: "budget",
+          bytes: chunkBytes,
+        });
+      }
+      omittedFiles = Array.from(new Set(omittedFiles));
+    } else {
+      // Non-git unified diff fallback: slice cleanly on a UTF-8 line boundary.
+      const buf = Buffer.from(diffClean, "utf8");
+      const safeSlice = truncateUtf8Buffer(buf, maxDiffBytes);
+      const slicedStr = safeSlice.toString("utf8");
+      const lastNewline = slicedStr.lastIndexOf("\n");
+      finalText = lastNewline > 0 ? slicedStr.slice(0, lastNewline + 1) : slicedStr;
+      omittedEntries.push({
+        path: "<diff>",
+        reason: "budget",
+        bytes: Math.max(0, totalBytes - Buffer.byteLength(finalText, "utf8")),
+      });
+    }
   }
 
+  const reviewedBytes = Buffer.byteLength(finalText, "utf8");
   const sha256 = crypto.createHash("sha256").update(finalText).digest("hex");
   const changedFiles = extractChangedFilesFromDiff(finalText);
 
@@ -596,10 +717,13 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
       base: baseSha,
       head: headSha,
       target,
+      totalBytes,
       reviewedBytes,
+      limitBytes: maxDiffBytes,
       truncated,
       untrackedIncluded,
       omittedFiles,
+      omittedEntries,
       blockedFiles,
     },
     changedFiles,
@@ -613,6 +737,7 @@ export interface LoadContextOptions {
   changedFiles?: string[] | undefined;
   maxContextBytes?: number | undefined;
   allowSecretFiles?: string[] | undefined;
+  allowSecretContent?: boolean | undefined;
   ignorePatterns?: string[] | undefined;
   gitRev?: string | undefined;
   prNumber?: string | undefined;
@@ -633,9 +758,12 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
       contextText: "",
       contextFiles: [],
       contextBytes: 0,
+      truncated: false,
       blockedFiles: [],
       omittedFiles: [],
+      omittedEntries: [],
       unavailableContextFiles: [],
+      secretContentFindings: [],
     };
   }
 
@@ -643,6 +771,8 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
   const displayPathMap = new Map<string, string>();
   const explicitFiles = new Set<string>();
   const omittedFiles: string[] = [];
+  const omittedEntries: OmittedFileEntry[] = [];
+  const secretContentFindings: SecretContentFinding[] = [];
 
   if (options.files) {
     let cachedRepoFiles: string[] | undefined;
@@ -683,6 +813,7 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
     for (const f of options.changedFiles) {
       if (matchesAnyGlob(f, ignorePatterns)) {
         omittedFiles.push(f);
+        omittedEntries.push({ path: f, reason: "ignore-pattern" });
         continue;
       }
       candidateFiles.add(f);
@@ -713,9 +844,13 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
   }
 
   omittedFiles.push(...binaryBlocked);
+  for (const binFile of binaryBlocked) {
+    omittedEntries.push({ path: binFile, reason: "binary" });
+  }
   const blockedSecrets = [...secretBlocked];
 
   let totalBytes = 0;
+  let contextTruncated = false;
   const attachedFiles: string[] = [];
   const textBlocks: string[] = [];
   const unavailableContextFiles: string[] = [];
@@ -788,7 +923,9 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
           const stat = fs.lstatSync(safePath);
           const remaining = maxBytes - totalBytes;
           if (stat.size > remaining && remaining <= 200) {
+            contextTruncated = true;
             omittedFiles.push(relPath);
+            omittedEntries.push({ path: relPath, reason: "budget", bytes: stat.size });
             break;
           }
           buf = fs.readFileSync(safePath);
@@ -796,29 +933,39 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
 
         if (isBinaryContent(buf)) {
           omittedFiles.push(relPath);
+          omittedEntries.push({ path: relPath, reason: "binary", bytes: buf.length });
           continue;
         }
 
+        const label = displayPathMap.get(relPath) ?? relPath;
+        const fullText = buf.toString("utf8");
+        if (!options.allowSecretContent) {
+          secretContentFindings.push(...scanContentForSecrets(fullText, `context:${label}`));
+        }
+
         if (totalBytes + buf.length > maxBytes) {
+          contextTruncated = true;
           const available = Math.max(0, maxBytes - totalBytes);
-          const label = displayPathMap.get(relPath) ?? relPath;
           if (available > 200) {
             const slice = truncateUtf8Buffer(buf, available);
-            textBlocks.push(
-              `--- File: ${label} (truncated) ---\n${slice.toString("utf8")}\n... [content truncated]`,
-            );
+            textBlocks.push(`--- File: ${label} ---\n${slice.toString("utf8")}`);
             attachedFiles.push(label);
             totalBytes += slice.length;
+            omittedEntries.push({
+              path: relPath,
+              reason: "budget",
+              bytes: Math.max(0, buf.length - slice.length),
+            });
           } else {
             omittedFiles.push(relPath);
+            omittedEntries.push({ path: relPath, reason: "budget", bytes: buf.length });
           }
           break;
         }
 
-        const label = displayPathMap.get(relPath) ?? relPath;
         totalBytes += buf.length;
         attachedFiles.push(label);
-        textBlocks.push(`--- File: ${label} ---\n${buf.toString("utf8")}`);
+        textBlocks.push(`--- File: ${label} ---\n${fullText}`);
       } catch (err) {
         if (err instanceof CliError) {
           throw err;
@@ -836,8 +983,11 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
     contextText: textBlocks.join("\n\n"),
     contextFiles: attachedFiles,
     contextBytes: totalBytes,
+    truncated: contextTruncated,
     blockedFiles: Array.from(new Set(blockedSecrets)),
     omittedFiles: Array.from(new Set(omittedFiles)),
+    omittedEntries,
     unavailableContextFiles: Array.from(new Set(unavailableContextFiles)),
+    secretContentFindings,
   };
 }

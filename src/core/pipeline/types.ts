@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { corroborate, Evidence, Ledger, Adjudication } from "dissent";
-import type { LoadedDiffResult, LoadedContextResult } from "../context-loader.js";
+import type {
+  LoadedDiffResult,
+  LoadedContextResult,
+  OmittedFileEntry,
+} from "../context-loader.js";
 import type { ResolvedPreset, PresetGateRule } from "../presets.js";
 import type { LoadedSchemaResult, SchemaPreflightResult } from "../schema-loader.js";
 import type { ModelResolverDeps, ParsedWitnessRoute } from "../models.js";
@@ -125,6 +129,21 @@ export interface GateEnvelopeResult {
   triggeredBy: string[];
 }
 
+export interface ReviewCoverage {
+  partial: boolean;
+  totalBytes: number;
+  reviewedBytes: number;
+  limitBytes: number;
+  limitingModel?: string | undefined;
+  limitingContextWindow?: number | undefined;
+  context: {
+    attachedBytes: number;
+    truncated: boolean;
+    unavailableFiles: string[];
+  };
+  omitted: OmittedFileEntry[];
+}
+
 export interface CliEnvelope {
   protocol: "dissent-cli/1";
   exitCode: ExitCode;
@@ -146,6 +165,7 @@ export interface CliEnvelope {
   estimate?: CostEstimate | undefined;
   actualCostUsd?: number | null | undefined;
   diff?: LoadedDiffResult["meta"] | undefined;
+  reviewCoverage?: ReviewCoverage | undefined;
   contextFiles?: string[] | undefined;
   contextBytes?: number | undefined;
   blockedFiles?: string[] | undefined;
@@ -244,6 +264,7 @@ export type ResolvedInputState =
           }
         | undefined;
       hadExplicitNullGate: boolean;
+      envelopeTruncatedDiff: boolean;
       adjudicateOpts: AdjudicateOptions;
     };
 

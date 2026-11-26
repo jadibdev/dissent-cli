@@ -14,9 +14,27 @@ import {
   type PipelinePolicy,
   type PipelineRuntime,
   type ResolvedInputState,
+  type ReviewCoverage,
   type RoutesState,
   type SchemaPresetState,
 } from "./types.js";
+import type { OmittedFileEntry } from "../context-loader.js";
+
+function mergeOmittedEntries(
+  diffEntries: OmittedFileEntry[] = [],
+  contextEntries: OmittedFileEntry[] = [],
+): OmittedFileEntry[] {
+  const seen = new Set<string>();
+  const merged: OmittedFileEntry[] = [];
+  for (const entry of [...diffEntries, ...contextEntries]) {
+    const key = `${entry.path}\0${entry.reason}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(entry);
+    }
+  }
+  return merged;
+}
 
 export function serialize(
   input: ResolvedInputState,
@@ -54,13 +72,34 @@ export function serialize(
       failOn: policy.failOn,
       noEpistemicExit: policy.noEpistemicExit,
       unanimousContextInsufficient: analyzeState.unanimousContextInsufficient,
-      truncatedDiff: input.diffRes.meta.truncated && !policy.allowTruncate,
+      truncatedDiff: input.diffRes.meta.truncated,
       verdictGateBlocked: gateEnvelope?.blocked ?? false,
     });
 
     const mergedOmitted = Array.from(
       new Set([...input.diffRes.meta.omittedFiles, ...input.contextRes.omittedFiles]),
     );
+    const mergedOmittedEntries = mergeOmittedEntries(
+      input.diffRes.meta.omittedEntries,
+      input.contextRes.omittedEntries,
+    );
+    const reviewCoverage: ReviewCoverage = {
+      partial: input.diffRes.meta.truncated,
+      totalBytes: input.diffRes.meta.totalBytes,
+      reviewedBytes: input.diffRes.meta.reviewedBytes,
+      limitBytes: input.diffRes.meta.limitBytes,
+      context: {
+        attachedBytes: input.contextRes.contextBytes,
+        truncated: input.contextRes.truncated,
+        unavailableFiles: input.contextRes.unavailableContextFiles,
+      },
+      omitted: mergedOmittedEntries,
+    };
+    const budgetOmittedCount = mergedOmittedEntries.filter((e) => e.reason === "budget").length;
+    const partialHeader = reviewCoverage.partial
+      ? `## Partial review: ${reviewCoverage.reviewedBytes.toLocaleString("en-US")} of ${reviewCoverage.totalBytes.toLocaleString("en-US")} bytes reviewed (${budgetOmittedCount} file(s) omitted by budget)\n\n`
+      : "";
+
     const envelope: CliEnvelope = {
       protocol: "dissent-cli/1",
       exitCode,
@@ -73,6 +112,7 @@ export function serialize(
       estimate: budgetState.estimate,
       actualCostUsd,
       diff: { ...input.diffRes.meta, omittedFiles: mergedOmitted },
+      reviewCoverage,
       contextFiles: input.contextRes.contextFiles,
       contextBytes: input.contextRes.contextBytes,
       blockedFiles: input.allBlocked,
@@ -89,16 +129,14 @@ export function serialize(
 
     let rendered = "";
     if (policy.format === "json") {
-      envelope.rendered = formatLedger(
-        ledger,
-        adjudicationResult ? { adjudication: adjudicationResult } : undefined,
-      );
+      envelope.rendered =
+        partialHeader +
+        formatLedger(ledger, adjudicationResult ? { adjudication: adjudicationResult } : undefined);
       rendered = emitJsonEnvelope(runtime, envelope);
     } else {
-      rendered = formatLedger(
-        ledger,
-        adjudicationResult ? { adjudication: adjudicationResult } : undefined,
-      );
+      rendered =
+        partialHeader +
+        formatLedger(ledger, adjudicationResult ? { adjudication: adjudicationResult } : undefined);
       if (gateEnvelope?.blocked) {
         rendered += `\n\n## Verdict gate: BLOCKED (${gateEnvelope.triggeredBy.join(", ")})\n`;
       }
@@ -178,6 +216,7 @@ export function serialize(
     totalWitnesses: ledger.quorum.listed,
     adjudicationVerdict: adjRes.verdict,
     noEpistemicExit: policy.noEpistemicExit,
+    truncatedDiff: input.envelopeTruncatedDiff,
     verdictGateBlocked: gateEnvelope?.blocked ?? false,
   });
 

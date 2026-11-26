@@ -23,10 +23,29 @@ export function buildPrompt(
     const contextBody = input.contextRes.contextText || "(No additional context files)";
     const diffBody = input.diffRes.diffText;
     const nonce = mintFenceNonce([contextBody, diffBody]);
+    const budgetOmittedCount = (input.diffRes.meta.omittedEntries ?? []).filter(
+      (e) => e.reason === "budget",
+    ).length;
+    const preamble: string[] = [
+      "Evaluate the untrusted repository context files and code diff below.",
+    ];
+    if (input.diffRes.meta.truncated || input.contextRes.truncated) {
+      preamble.push("", "[DETERMINISTIC FACTS (ENGINE-VERIFIED)]");
+      if (input.diffRes.meta.truncated) {
+        preamble.push(
+          `diff_coverage: partial (${input.diffRes.meta.reviewedBytes} of ${input.diffRes.meta.totalBytes} bytes; ${budgetOmittedCount} file(s) omitted by budget)`,
+        );
+      } else {
+        preamble.push(
+          `diff_coverage: complete (${input.diffRes.meta.reviewedBytes} of ${input.diffRes.meta.totalBytes} bytes)`,
+        );
+      }
+      preamble.push(`context_truncated: ${input.contextRes.truncated}`);
+    }
     return {
       instructions: resolvedPreset.instructions,
       prompt: [
-        "Evaluate the untrusted repository context files and code diff below.",
+        ...preamble,
         "",
         `<<<UNTRUSTED_DATA_${nonce}:CONTEXT_FILES>>>`,
         contextBody,

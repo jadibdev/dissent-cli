@@ -6,7 +6,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { type Evidence, type Ledger } from "dissent";
 import { handleReview, handleAsk, type ReviewOptions, type AskOptions } from "./core/handlers.js";
-import { adjudicateStoredRun, type CommonHandlerDeps } from "./core/run-pipeline.js";
+import {
+  adjudicateStoredRun,
+  type CommonHandlerDeps,
+  type StoredRunDiffOptions,
+} from "./core/run-pipeline.js";
 import { loadConfig } from "./core/config.js";
 import { getPackageVersion } from "./core/package-meta.js";
 import { type CliStatus, type ExitCode } from "./core/exit-codes.js";
@@ -18,12 +22,15 @@ export interface StoredRun {
   runId: string;
   createdAt: number;
   gating: boolean;
-  target?: "working-tree" | "staged" | "base" | "pr" | undefined;
+  target?: "working-tree" | "staged" | "base" | "pr" | "patch" | undefined;
   base?: string | undefined;
   head?: string | undefined;
   prNumber?: string | undefined;
   ledger: Ledger<unknown, string>;
   diffSha?: string | undefined;
+  sourceSha256?: string | undefined;
+  diffOptions?: StoredRunDiffOptions | undefined;
+  truncated?: boolean | undefined;
   preset?:
     | {
         id: string;
@@ -363,6 +370,14 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
             prNumber: args.pr,
             ledger,
             diffSha,
+            sourceSha256: res.envelope?.diff?.sourceSha256,
+            diffOptions: {
+              includeLockfiles: reviewOpts.includeLockfiles,
+              maxDiffBytes: reviewOpts.maxDiffBytes ?? reviewOpts.repoConfig?.maxDiffBytes,
+            },
+            truncated: Boolean(
+              res.envelope?.reviewCoverage?.partial ?? res.envelope?.diff?.truncated ?? false,
+            ),
             preset: res.envelope?.preset,
             repoPath: targetRepo,
             status,
@@ -621,6 +636,9 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
         head: stored.head,
         prNumber: stored.prNumber,
         diffSha: stored.diffSha,
+        sourceSha256: stored.sourceSha256,
+        diffOptions: stored.diffOptions,
+        truncated: stored.truncated,
         preset: stored.preset,
         repoPath: stored.repoPath,
         evidence: args.evidence as Evidence[] | undefined,

@@ -28,6 +28,7 @@ import {
   type PipelinePolicy,
   type PipelineRuntime,
   type ResolvedInputState,
+  type ReviewCoverage,
   type ReviewOptions,
   type StageResult,
 } from "./types.js";
@@ -175,24 +176,54 @@ export async function resolveInput(
       );
     }
 
-    if (!diffRes.diffText.trim() && !rev.dryRun) {
-      return fail(
-        runtime,
-        "Error: No reviewable changes found in target diff after secret/lockfile filtering.\n",
-        "No reviewable changes",
-        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
-        "empty-diff",
+    if (!rev.allowSecretContent) {
+      const rawDiffFindings: SecretContentFinding[] = scanContentForSecrets(
+        diffRes.rawPatchText,
+        "diff",
+        { diffOnlyAddedLines: true },
       );
+      if (rawDiffFindings.length > 0) {
+        const summary = rawDiffFindings
+          .map((f) => `${f.source}:${f.line} [${f.ruleId}]`)
+          .join(", ");
+        return fail(
+          runtime,
+          `Error: Potential credential or secret detected in reviewed content (${summary}). Pass --allow-secret-content to override.\n`,
+          "Content secret detected",
+          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          "secret-content",
+        );
+      }
     }
 
-    if (diffRes.meta.truncated && !rev.allowTruncate && !rev.dryRun) {
-      runtime.writeErr(
-        `Error: Diff size (${diffRes.meta.reviewedBytes} bytes) exceeds maximum limit. Truncated without --allow-truncate.\n`,
-      );
+    if (diffRes.meta.truncated && (!rev.allowTruncate || !diffRes.diffText.trim()) && !rev.dryRun) {
+      const totalStr = diffRes.meta.totalBytes.toLocaleString("en-US");
+      const limitStr = diffRes.meta.limitBytes.toLocaleString("en-US");
+      const actionableMsg =
+        !diffRes.diffText.trim() && rev.allowTruncate
+          ? `Error: Diff is ${totalStr} bytes after filtering and even the first file exceeds the current limit of ${limitStr} bytes (0 complete files fit). ` +
+            `Options: narrow the range (--base HEAD~1), use a larger-window pool (-m google/gemini-2.5-flash,...), ` +
+            `or raise --max-diff-bytes.\n`
+          : `Error: Diff is ${totalStr} bytes after filtering; current limit is ${limitStr} bytes. ` +
+            `Options: narrow the range (--base HEAD~1), use a larger-window pool (-m google/gemini-2.5-flash,...), ` +
+            `or allow a partial review (--allow-truncate; caps verdict at review-required, never clear).\n`;
+      runtime.writeErr(actionableMsg);
       const { status, exitCode } = resolveRunOutcome(
         { kind: "truncated" },
         { noEpistemicExit: rev.noEpistemicExit },
       );
+      const reviewCoverage: ReviewCoverage = {
+        partial: true,
+        totalBytes: diffRes.meta.totalBytes,
+        reviewedBytes: diffRes.meta.reviewedBytes,
+        limitBytes: diffRes.meta.limitBytes,
+        context: {
+          attachedBytes: 0,
+          truncated: false,
+          unavailableFiles: [],
+        },
+        omitted: diffRes.meta.omittedEntries ?? [],
+      };
       const truncatedEnvelope: CliEnvelope = {
         protocol: "dissent-cli/1",
         exitCode,
@@ -200,7 +231,9 @@ export async function resolveInput(
         gating: true,
         blind: true,
         diff: diffRes.meta,
+        reviewCoverage,
         blockedFiles: diffRes.meta.blockedFiles,
+        omittedFiles: diffRes.meta.omittedFiles,
         ...(policy.configOverrides && policy.configOverrides.length > 0
           ? { configOverrides: policy.configOverrides }
           : {}),
@@ -220,8 +253,18 @@ export async function resolveInput(
       }
       return {
         ok: false,
-        failure: { exitCode, envelope: truncatedEnvelope, output: "Diff truncated" },
+        failure: { exitCode, envelope: truncatedEnvelope, output: actionableMsg.trim() },
       };
+    }
+
+    if (!diffRes.diffText.trim() && !rev.dryRun) {
+      return fail(
+        runtime,
+        "Error: No reviewable changes found in target diff after secret/lockfile filtering.\n",
+        "No reviewable changes",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "empty-diff",
+      );
     }
 
     let contextRes: LoadedContextResult;
@@ -233,6 +276,7 @@ export async function resolveInput(
         changedFiles: diffRes.changedFiles,
         maxContextBytes: rev.maxContextBytes ?? rev.repoConfig?.maxContextBytes,
         allowSecretFiles: rev.allowSecretFiles,
+        allowSecretContent: rev.allowSecretContent,
         ignorePatterns: rev.repoConfig?.ignorePatterns,
         gitRev: rev.staged
           ? ""
@@ -242,7 +286,7 @@ export async function resolveInput(
               ? (diffRes.meta.head ?? "")
               : undefined,
         prNumber: rev.pr,
-        patchOrStdinTarget: Boolean((rev.patchFile || rev.stdin) && !rev.worktree),
+        patchOrStdinTarget: Boolean(rev.patchFile || rev.stdin),
         strictExplicitFiles: true,
       });
     } catch (err) {
@@ -276,23 +320,17 @@ export async function resolveInput(
       }
     }
 
-    if (!rev.allowSecretContent) {
-      const contentFindings: SecretContentFinding[] = [
-        ...scanContentForSecrets(diffRes.diffText, "diff", { diffOnlyAddedLines: true }),
-        ...scanContentForSecrets(contextRes.contextText, "context"),
-      ];
-      if (contentFindings.length > 0) {
-        const summary = contentFindings
-          .map((f) => `${f.source}:${f.line} [${f.ruleId}]`)
-          .join(", ");
-        return fail(
-          runtime,
-          `Error: Potential credential or secret detected in reviewed content (${summary}). Pass --allow-secret-content to override.\n`,
-          "Content secret detected",
-          EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
-          "secret-content",
-        );
-      }
+    if (!rev.allowSecretContent && contextRes.secretContentFindings.length > 0) {
+      const summary = contextRes.secretContentFindings
+        .map((f) => `${f.source}:${f.line} [${f.ruleId}]`)
+        .join(", ");
+      return fail(
+        runtime,
+        `Error: Potential credential or secret detected in reviewed content (${summary}). Pass --allow-secret-content to override.\n`,
+        "Content secret detected",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "secret-content",
+      );
     }
 
     return {
@@ -395,6 +433,7 @@ export async function resolveInput(
         cwd: runtime.cwd,
         files: ask.files,
         allowSecretFiles: ask.allowSecretFiles,
+        allowSecretContent: ask.allowSecretContent,
         ignorePatterns: ask.repoConfig?.ignorePatterns,
         strictExplicitFiles: true,
       });
@@ -426,7 +465,7 @@ export async function resolveInput(
       const contentFindings: SecretContentFinding[] = [
         ...scanContentForSecrets(questionText, "question"),
         ...scanContentForSecrets(cmdContext, "cmd-output"),
-        ...scanContentForSecrets(contextRes.contextText, "context"),
+        ...contextRes.secretContentFindings,
       ];
       if (contentFindings.length > 0) {
         const summary = contentFindings
@@ -490,14 +529,17 @@ export async function resolveInput(
       }
     | undefined;
   let hadExplicitNullGate = false;
+  let envelopeTruncatedDiff = false;
   try {
     const raw = fs.readFileSync(fullLedgerPath, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (parsed["protocol"] === "dissent-cli/1" && parsed["ledger"]) {
       isEnvelope = true;
       ledger = parsed["ledger"] as Ledger<unknown, string>;
-      const diffMeta = parsed["diff"] as { sha256?: string } | undefined;
+      const reviewCoverageObj = parsed["reviewCoverage"] as { partial?: boolean } | undefined;
+      const diffMeta = parsed["diff"] as { sha256?: string; truncated?: boolean } | undefined;
       envelopeDiffSha = diffMeta?.sha256 ?? "";
+      envelopeTruncatedDiff = Boolean(reviewCoverageObj?.partial ?? diffMeta?.truncated ?? false);
       envelopePreset = parsed["preset"] as
         | {
             id: string;
@@ -540,6 +582,7 @@ export async function resolveInput(
       isEnvelope,
       envelopePreset,
       hadExplicitNullGate,
+      envelopeTruncatedDiff,
       adjudicateOpts: adj,
     },
   };

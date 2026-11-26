@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { formatLedger, type Evidence, type Ledger, type Adjudication } from "dissent";
 import { loadDiff, resolveGitRoot } from "./context-loader.js";
 import { runCheckCommand, parseCheckEnvEntries, resolveContainedCheckCwd } from "./check-runner.js";
@@ -141,6 +142,12 @@ export async function runPipeline(
   );
 }
 
+export interface StoredRunDiffOptions {
+  includeLockfiles?: boolean | undefined;
+  maxDiffBytes?: number | undefined;
+  noNoiseReduction?: boolean | undefined;
+}
+
 export interface StoredRunAdjudicationInput {
   ledger: Ledger<unknown, string>;
   gating?: boolean | undefined;
@@ -150,6 +157,9 @@ export interface StoredRunAdjudicationInput {
   prNumber?: string | undefined;
   rawPatchText?: string | undefined;
   diffSha?: string | undefined;
+  sourceSha256?: string | undefined;
+  diffOptions?: StoredRunDiffOptions | undefined;
+  truncated?: boolean | undefined;
   preset?:
     | {
         id: string;
@@ -223,12 +233,29 @@ export async function adjudicateStoredRun(
   }
 
   // Re-verify the stored diff against the repository before executing checks or settling claims.
-  if (input.target && input.target !== "pr" && input.target !== "patch") {
+  if (input.target === "patch") {
+    if (input.rawPatchText === undefined) {
+      return {
+        ok: false,
+        message: "Stored patch run is missing rawPatchText; cannot verify patch diff binding.",
+      };
+    }
+    const expectedSourceSha = input.sourceSha256 ?? input.diffSha;
+    const actualSourceSha = crypto.createHash("sha256").update(input.rawPatchText).digest("hex");
+    if (actualSourceSha !== expectedSourceSha) {
+      return {
+        ok: false,
+        message: `Stored patch source SHA mismatch (expected ${expectedSourceSha}, current ${actualSourceSha}). Re-run dissent_review before adjudicating.`,
+      };
+    }
+  } else if (input.target && input.target !== "pr") {
     try {
       const currentDiff = loadDiff({
         cwd: input.repoPath,
         staged: input.target === "staged",
         base: input.target === "base" ? input.base : undefined,
+        includeLockfiles: input.diffOptions?.includeLockfiles,
+        maxDiffBytes: input.diffOptions?.maxDiffBytes,
       });
       if (currentDiff.meta.sha256 !== input.diffSha) {
         return {
@@ -260,7 +287,12 @@ export async function adjudicateStoredRun(
         });
         effectiveCwd = wt.worktreePath;
         if (input.target === "pr") {
-          const prDiff = loadDiff({ cwd: effectiveCwd, pr: input.prNumber });
+          const prDiff = loadDiff({
+            cwd: effectiveCwd,
+            pr: input.prNumber,
+            includeLockfiles: input.diffOptions?.includeLockfiles,
+            maxDiffBytes: input.diffOptions?.maxDiffBytes,
+          });
           if (prDiff.meta.sha256 !== input.diffSha) {
             return {
               ok: false,
@@ -356,6 +388,7 @@ export async function adjudicateStoredRun(
     answeredCount: input.ledger.quorum.answered,
     totalWitnesses: input.ledger.quorum.listed,
     adjudicationVerdict: adj.verdict,
+    truncatedDiff: Boolean(input.truncated),
     verdictGateBlocked: analyzeRes.value.gateEnvelope?.blocked ?? false,
   });
 

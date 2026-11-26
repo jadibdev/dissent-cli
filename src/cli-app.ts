@@ -241,6 +241,8 @@ export function createCli(deps: CliDeps = {}): Command {
         quiet: cmdOpts.quiet,
         signal: deps.signal,
         repoConfig: loaded.config,
+        repoConfigTrusted: loaded.trusted,
+        untrustedCapKeys: loaded.untrustedCapKeys,
         configOverrides: loaded.configOverrides,
       };
 
@@ -326,6 +328,8 @@ export function createCli(deps: CliDeps = {}): Command {
         quiet: cmdOpts.quiet,
         signal: deps.signal,
         repoConfig: loaded.config,
+        repoConfigTrusted: loaded.trusted,
+        untrustedCapKeys: loaded.untrustedCapKeys,
         configOverrides: loaded.configOverrides,
       };
 

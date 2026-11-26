@@ -18,6 +18,13 @@ import { resolveRunOutcome, EXIT_CODES } from "../exit-codes.js";
 import { CliError } from "../errors.js";
 import { scanContentForSecrets, type SecretContentFinding } from "../secrets-filter.js";
 import {
+  computeContextLimitBytes,
+  FALLBACK_MAX_CONTEXT_BYTES,
+  FALLBACK_MAX_DIFF_BYTES,
+  formatContextWindowTokens,
+  type PoolBudgets,
+} from "../pricing.js";
+import {
   buildCheckBaseEnv,
   emitJsonEnvelope,
   fail,
@@ -35,15 +42,110 @@ import {
 
 const MAX_PROMPT_BYTES = 256 * 1024; // 256 KB
 
+function appendConfigOverride(
+  policy: PipelinePolicy,
+  runtime: PipelineRuntime,
+  entry: string,
+): void {
+  if (!policy.configOverrides) {
+    policy.configOverrides = [];
+  }
+  policy.configOverrides.push(entry);
+  runtime.configOverrides = policy.configOverrides;
+  if (!policy.quiet) {
+    runtime.writeErr(`[config] ${entry}\n`);
+  }
+}
+
+function resolveEffectiveByteLimit(params: {
+  key: "maxDiffBytes" | "maxContextBytes";
+  flagName: "--max-diff-bytes" | "--max-context-bytes";
+  cliValue: number | undefined;
+  repoConfigValue: number | undefined;
+  isUntrustedRepoCap: boolean;
+  defaultLimitBytes: number;
+  hardCeilingBytes: number;
+  allowTruncate: boolean;
+  policy: PipelinePolicy;
+  runtime: PipelineRuntime;
+}): number {
+  const {
+    key,
+    flagName,
+    cliValue,
+    repoConfigValue,
+    isUntrustedRepoCap,
+    defaultLimitBytes,
+    hardCeilingBytes,
+    allowTruncate,
+    policy,
+    runtime,
+  } = params;
+
+  if (cliValue !== undefined) {
+    if (cliValue > hardCeilingBytes && !allowTruncate) {
+      if (!policy.quiet) {
+        runtime.writeErr(
+          `[limits] ${flagName} (${cliValue}) exceeds pool input budget (${hardCeilingBytes}); clamping to ${hardCeilingBytes}.\n`,
+        );
+      }
+      return hardCeilingBytes;
+    }
+    return cliValue;
+  }
+
+  if (repoConfigValue !== undefined) {
+    if (isUntrustedRepoCap) {
+      const clamped = Math.min(repoConfigValue, defaultLimitBytes);
+      if (clamped < repoConfigValue) {
+        appendConfigOverride(
+          policy,
+          runtime,
+          `[BLOCKED] ${key}: clamped ${repoConfigValue} to pool ceiling ${defaultLimitBytes} (requires --trust-repo-config)`,
+        );
+      }
+      return clamped;
+    }
+    if (repoConfigValue > hardCeilingBytes && !allowTruncate) {
+      if (!policy.quiet) {
+        runtime.writeErr(
+          `[limits] config ${key} (${repoConfigValue}) exceeds pool input budget (${hardCeilingBytes}); clamping to ${hardCeilingBytes}.\n`,
+        );
+      }
+      return hardCeilingBytes;
+    }
+    return repoConfigValue;
+  }
+
+  return defaultLimitBytes;
+}
+
+function formatLimitingModelNote(poolBudgets?: PoolBudgets): string {
+  if (!poolBudgets) return "";
+  if (poolBudgets.limitingModel && poolBudgets.limitingContextWindow !== undefined) {
+    return ` (limited by ${poolBudgets.limitingModel}, ${formatContextWindowTokens(poolBudgets.limitingContextWindow)})`;
+  }
+  if (poolBudgets.fallbackUsed && poolBudgets.unknownWindowModels.length > 0) {
+    return ` (120 KB fallback; unknown context window for ${poolBudgets.unknownWindowModels.join(", ")})`;
+  }
+  return "";
+}
+
 export async function resolveInput(
   mode: PipelineMode,
   options: ReviewOptions | AskOptions | AdjudicateOptions,
   policy: PipelinePolicy,
   runtime: PipelineRuntime,
+  poolBudgets?: PoolBudgets,
 ): Promise<StageResult<ResolvedInputState>> {
   if (policy.configOverrides && policy.configOverrides.length > 0 && !policy.quiet) {
     for (const override of policy.configOverrides) {
       runtime.writeErr(`[config] ${override}\n`);
+    }
+  }
+  if (poolBudgets && poolBudgets.warnings.length > 0 && !policy.quiet) {
+    for (const warning of poolBudgets.warnings) {
+      runtime.writeErr(`[limits] ${warning}\n`);
     }
   }
 
@@ -137,6 +239,24 @@ export async function resolveInput(
       }
     }
 
+    const isUntrustedRevCap = (key: "maxDiffBytes" | "maxContextBytes"): boolean =>
+      rev.untrustedCapKeys !== undefined
+        ? rev.untrustedCapKeys.includes(key)
+        : rev.repoConfigTrusted === false;
+
+    const effectiveDiffLimitBytes = resolveEffectiveByteLimit({
+      key: "maxDiffBytes",
+      flagName: "--max-diff-bytes",
+      cliValue: rev.maxDiffBytes,
+      repoConfigValue: rev.repoConfig?.maxDiffBytes,
+      isUntrustedRepoCap: isUntrustedRevCap("maxDiffBytes"),
+      defaultLimitBytes: poolBudgets?.diffLimitBytes ?? FALLBACK_MAX_DIFF_BYTES,
+      hardCeilingBytes: poolBudgets?.inputBudgetBytes ?? FALLBACK_MAX_DIFF_BYTES,
+      allowTruncate: policy.allowTruncate,
+      policy,
+      runtime,
+    });
+
     let diffRes: LoadedDiffResult;
     try {
       diffRes = loadDiff({
@@ -147,7 +267,7 @@ export async function resolveInput(
         patchFile: rev.patchFile,
         stdin: rev.stdin,
         includeLockfiles: rev.includeLockfiles,
-        maxDiffBytes: rev.maxDiffBytes ?? rev.repoConfig?.maxDiffBytes,
+        maxDiffBytes: effectiveDiffLimitBytes,
         allowSecretFiles: rev.allowSecretFiles,
         ignorePatterns: rev.repoConfig?.ignorePatterns,
       });
@@ -199,12 +319,13 @@ export async function resolveInput(
     if (diffRes.meta.truncated && (!rev.allowTruncate || !diffRes.diffText.trim()) && !rev.dryRun) {
       const totalStr = diffRes.meta.totalBytes.toLocaleString("en-US");
       const limitStr = diffRes.meta.limitBytes.toLocaleString("en-US");
+      const limitingNote = formatLimitingModelNote(poolBudgets);
       const actionableMsg =
         !diffRes.diffText.trim() && rev.allowTruncate
-          ? `Error: Diff is ${totalStr} bytes after filtering and even the first file exceeds the current limit of ${limitStr} bytes (0 complete files fit). ` +
+          ? `Error: Diff is ${totalStr} bytes after filtering and even the first file exceeds the current limit of ${limitStr} bytes${limitingNote} (0 complete files fit). ` +
             `Options: narrow the range (--base HEAD~1), use a larger-window pool (-m google/gemini-2.5-flash,...), ` +
             `or raise --max-diff-bytes.\n`
-          : `Error: Diff is ${totalStr} bytes after filtering; current limit is ${limitStr} bytes. ` +
+          : `Error: Diff is ${totalStr} bytes after filtering; current limit is ${limitStr} bytes${limitingNote}. ` +
             `Options: narrow the range (--base HEAD~1), use a larger-window pool (-m google/gemini-2.5-flash,...), ` +
             `or allow a partial review (--allow-truncate; caps verdict at review-required, never clear).\n`;
       runtime.writeErr(actionableMsg);
@@ -217,6 +338,12 @@ export async function resolveInput(
         totalBytes: diffRes.meta.totalBytes,
         reviewedBytes: diffRes.meta.reviewedBytes,
         limitBytes: diffRes.meta.limitBytes,
+        ...(poolBudgets?.limitingModel !== undefined
+          ? { limitingModel: poolBudgets.limitingModel }
+          : {}),
+        ...(poolBudgets?.limitingContextWindow !== undefined
+          ? { limitingContextWindow: poolBudgets.limitingContextWindow }
+          : {}),
         context: {
           attachedBytes: 0,
           truncated: false,
@@ -267,6 +394,22 @@ export async function resolveInput(
       );
     }
 
+    const computedContextLimit = poolBudgets
+      ? computeContextLimitBytes(poolBudgets, diffRes.meta.reviewedBytes)
+      : FALLBACK_MAX_CONTEXT_BYTES;
+    const effectiveContextLimitBytes = resolveEffectiveByteLimit({
+      key: "maxContextBytes",
+      flagName: "--max-context-bytes",
+      cliValue: rev.maxContextBytes,
+      repoConfigValue: rev.repoConfig?.maxContextBytes,
+      isUntrustedRepoCap: isUntrustedRevCap("maxContextBytes"),
+      defaultLimitBytes: computedContextLimit,
+      hardCeilingBytes: computedContextLimit,
+      allowTruncate: policy.allowTruncate,
+      policy,
+      runtime,
+    });
+
     let contextRes: LoadedContextResult;
     try {
       contextRes = loadContext({
@@ -274,7 +417,8 @@ export async function resolveInput(
         contextMode: rev.contextMode ?? "changed-files",
         files: rev.files,
         changedFiles: diffRes.changedFiles,
-        maxContextBytes: rev.maxContextBytes ?? rev.repoConfig?.maxContextBytes,
+        addedFiles: diffRes.addedFiles,
+        maxContextBytes: effectiveContextLimitBytes,
         allowSecretFiles: rev.allowSecretFiles,
         allowSecretContent: rev.allowSecretContent,
         ignorePatterns: rev.repoConfig?.ignorePatterns,
@@ -341,6 +485,9 @@ export async function resolveInput(
         contextRes,
         allBlocked,
         reviewOpts: rev,
+        poolBudgets,
+        effectiveDiffLimitBytes,
+        effectiveContextLimitBytes,
       },
     };
   }
@@ -427,11 +574,32 @@ export async function resolveInput(
       cmdContext = `\n\n=== Command Output (${ask.cmd}) ===\nExit code: ${cmdRes.exitCode}\n${cmdRes.stdout}\n${cmdRes.stderr}`;
     }
 
+    const computedAskContextLimit = poolBudgets
+      ? computeContextLimitBytes(poolBudgets, 0)
+      : FALLBACK_MAX_CONTEXT_BYTES;
+    const isUntrustedAskCap =
+      ask.untrustedCapKeys !== undefined
+        ? ask.untrustedCapKeys.includes("maxContextBytes")
+        : ask.repoConfigTrusted === false;
+    const effectiveContextLimitBytes = resolveEffectiveByteLimit({
+      key: "maxContextBytes",
+      flagName: "--max-context-bytes",
+      cliValue: undefined,
+      repoConfigValue: ask.repoConfig?.maxContextBytes,
+      isUntrustedRepoCap: isUntrustedAskCap,
+      defaultLimitBytes: computedAskContextLimit,
+      hardCeilingBytes: computedAskContextLimit,
+      allowTruncate: policy.allowTruncate,
+      policy,
+      runtime,
+    });
+
     let contextRes: LoadedContextResult;
     try {
       contextRes = loadContext({
         cwd: runtime.cwd,
         files: ask.files,
+        maxContextBytes: effectiveContextLimitBytes,
         allowSecretFiles: ask.allowSecretFiles,
         allowSecretContent: ask.allowSecretContent,
         ignorePatterns: ask.repoConfig?.ignorePatterns,
@@ -489,6 +657,8 @@ export async function resolveInput(
         cmdContext,
         contextRes,
         askOpts: ask,
+        poolBudgets,
+        effectiveContextLimitBytes,
       },
     };
   }

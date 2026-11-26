@@ -3,9 +3,10 @@ import { loadAndNormalizeSchema, type LoadedSchemaResult } from "../schema-loade
 import { EXIT_CODES } from "../exit-codes.js";
 import {
   fail,
+  type AskOptions,
   type PipelinePolicy,
   type PipelineRuntime,
-  type ResolvedInputState,
+  type ReviewOptions,
   type SchemaPresetState,
   type StageResult,
 } from "./types.js";
@@ -127,6 +128,8 @@ export function resolveSchemaPresetForAdjudication(
     value: {
       resolvedPreset,
       presetMeta,
+      normalizedSchema: undefined,
+      normalizedSchemaBytes: 0,
       aiSchema: undefined,
       compare: undefined,
       strictCoverage: false,
@@ -137,29 +140,17 @@ export function resolveSchemaPresetForAdjudication(
 }
 
 export function resolveSchemaPreset(
-  input: ResolvedInputState,
+  mode: "review" | "ask",
+  options: ReviewOptions | AskOptions,
   policy: PipelinePolicy,
   runtime: PipelineRuntime,
 ): StageResult<SchemaPresetState> {
-  if (input.kind === "adjudicate") {
-    return resolveSchemaPresetForAdjudication(
-      {
-        isEnvelope: input.isEnvelope,
-        envelopePreset: input.envelopePreset,
-        hadExplicitNullGate: input.hadExplicitNullGate,
-        presetFlag: input.adjudicateOpts.preset,
-      },
-      runtime,
-    );
-  }
-
-  const opts = input.kind === "review" ? input.reviewOpts : input.askOpts;
-  const defaultPreset = input.kind === "review" ? "code-review" : "ask-general";
-  const presetName = opts.preset ?? opts.repoConfig?.preset ?? defaultPreset;
+  const defaultPreset = mode === "review" ? "code-review" : "ask-general";
+  const presetName = options.preset ?? options.repoConfig?.preset ?? defaultPreset;
 
   let resolvedPreset: ResolvedPreset;
   try {
-    resolvedPreset = resolvePreset(presetName, { customOptions: opts.option });
+    resolvedPreset = resolvePreset(presetName, { customOptions: options.option });
   } catch (err) {
     return fail(
       runtime,
@@ -170,14 +161,14 @@ export function resolveSchemaPreset(
     );
   }
 
-  const strictCoverage = opts.strictCoverage ?? resolvedPreset.strictCoverage;
-  const customSchemaInput = opts.schema ?? opts.repoConfig?.schema;
+  const strictCoverage = options.strictCoverage ?? resolvedPreset.strictCoverage;
+  const customSchemaInput = options.schema ?? options.repoConfig?.schema;
 
   let schemaRes: LoadedSchemaResult;
   try {
     schemaRes = loadAndNormalizeSchema(customSchemaInput ?? resolvedPreset.schema, {
       cwd: runtime.cwd,
-      strictFillRequired: opts.strictFillRequired,
+      strictFillRequired: options.strictFillRequired,
       strictCoverage,
     });
     for (const w of schemaRes.warnings) {
@@ -193,6 +184,11 @@ export function resolveSchemaPreset(
     );
   }
 
+  const normalizedSchemaBytes = Buffer.byteLength(
+    JSON.stringify(schemaRes.normalizedSchema),
+    "utf8",
+  );
+
   return {
     ok: true,
     value: {
@@ -207,8 +203,10 @@ export function resolveSchemaPreset(
             instructionsHash: resolvedPreset.instructionsHash,
             ...(resolvedPreset.options ? { options: resolvedPreset.options } : {}),
           },
+      normalizedSchema: schemaRes.normalizedSchema,
+      normalizedSchemaBytes,
       aiSchema: schemaRes.aiSchema,
-      compare: customSchemaInput ? (opts.repoConfig?.compare ?? {}) : resolvedPreset.compare,
+      compare: customSchemaInput ? (options.repoConfig?.compare ?? {}) : resolvedPreset.compare,
       strictCoverage,
       customSchemaInput,
       gateRule: !customSchemaInput && resolvedPreset.gate ? resolvedPreset.gate : null,

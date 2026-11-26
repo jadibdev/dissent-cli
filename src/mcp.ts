@@ -330,6 +330,8 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
           format: "text",
           signal,
           repoConfig: loaded.config,
+          repoConfigTrusted: loaded.trusted,
+          untrustedCapKeys: loaded.untrustedCapKeys,
           configOverrides: loaded.configOverrides,
         };
 
@@ -373,7 +375,10 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
             sourceSha256: res.envelope?.diff?.sourceSha256,
             diffOptions: {
               includeLockfiles: reviewOpts.includeLockfiles,
-              maxDiffBytes: reviewOpts.maxDiffBytes ?? reviewOpts.repoConfig?.maxDiffBytes,
+              maxDiffBytes:
+                res.envelope?.diff?.limitBytes ??
+                reviewOpts.maxDiffBytes ??
+                reviewOpts.repoConfig?.maxDiffBytes,
             },
             truncated: Boolean(
               res.envelope?.reviewCoverage?.partial ?? res.envelope?.diff?.truncated ?? false,
@@ -486,6 +491,8 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
           format: "text",
           signal,
           repoConfig: loaded.config,
+          repoConfigTrusted: loaded.trusted,
+          untrustedCapKeys: loaded.untrustedCapKeys,
           configOverrides: loaded.configOverrides,
         };
 

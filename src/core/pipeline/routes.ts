@@ -1,4 +1,5 @@
 import {
+  matchesAuthorModel,
   resolveWitnessRoutes,
   resolveAuthorExclusions,
   type ParsedWitnessRoute,
@@ -6,21 +7,26 @@ import {
 import { EXIT_CODES } from "../exit-codes.js";
 import {
   fail,
+  type AdjudicateOptions,
+  type AskOptions,
+  type PipelineMode,
   type PipelineRuntime,
-  type ResolvedInputState,
+  type ReviewOptions,
   type RoutesState,
   type StageResult,
 } from "./types.js";
 
 export function resolveRoutes(
-  input: ResolvedInputState,
+  mode: PipelineMode,
+  options: ReviewOptions | AskOptions | AdjudicateOptions,
   runtime: PipelineRuntime,
 ): StageResult<RoutesState> {
-  if (input.kind === "adjudicate") {
+  if (mode === "adjudicate") {
     return {
       ok: true,
       value: {
         parsedRoutes: [],
+        effectiveRoutes: [],
         matchedAuthorRoutes: [],
         excludeAuthor: false,
         authorExclusionMatched: true,
@@ -28,7 +34,7 @@ export function resolveRoutes(
     };
   }
 
-  const opts = input.kind === "review" ? input.reviewOpts : input.askOpts;
+  const opts = options as ReviewOptions | AskOptions;
   const activeEnv = runtime.deps.env ?? runtime.deps.modelResolverDeps?.env ?? process.env;
   const rawWitnessList =
     opts.models ??
@@ -48,11 +54,12 @@ export function resolveRoutes(
     );
   }
 
-  if (input.kind === "ask") {
+  if (mode === "ask") {
     return {
       ok: true,
       value: {
         parsedRoutes,
+        effectiveRoutes: parsedRoutes,
         matchedAuthorRoutes: [],
         excludeAuthor: false,
         authorExclusionMatched: true,
@@ -60,10 +67,14 @@ export function resolveRoutes(
     };
   }
 
-  const rev = input.reviewOpts;
+  const rev = options as ReviewOptions;
   const excludeAuthor = rev.authorModel ? (rev.excludeAuthor ?? true) : false;
   const matchedAuthorRoutes =
     excludeAuthor && rev.authorModel ? resolveAuthorExclusions(parsedRoutes, rev.authorModel) : [];
+  const effectiveRoutes =
+    excludeAuthor && rev.authorModel
+      ? parsedRoutes.filter((r) => !matchesAuthorModel(r, rev.authorModel!))
+      : parsedRoutes;
 
   let authorExclusionMatched = true;
   if (excludeAuthor && rev.authorModel) {
@@ -80,10 +91,10 @@ export function resolveRoutes(
         );
       }
       runtime.writeErr(warnMsg);
-    } else if (parsedRoutes.length - matchedAuthorRoutes.length < 2) {
+    } else if (effectiveRoutes.length < 2) {
       return fail(
         runtime,
-        `Error: Author exclusion leaves fewer than 2 witnesses (${parsedRoutes.length - matchedAuthorRoutes.length} remaining). Add more models or disable author exclusion.\n`,
+        `Error: Author exclusion leaves fewer than 2 witnesses (${effectiveRoutes.length} remaining). Add more models or disable author exclusion.\n`,
         "Insufficient witnesses after author exclusion",
         EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
         "quorum-precheck",
@@ -95,6 +106,7 @@ export function resolveRoutes(
     ok: true,
     value: {
       parsedRoutes,
+      effectiveRoutes,
       matchedAuthorRoutes,
       excludeAuthor,
       authorExclusionMatched,

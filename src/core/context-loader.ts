@@ -218,6 +218,7 @@ export interface LoadedDiffResult {
   rawPatchText: string;
   meta: DiffMetadata;
   changedFiles: string[];
+  addedFiles: string[];
 }
 
 export interface LoadedContextResult {
@@ -429,6 +430,25 @@ export function extractChangedFilesFromDiff(diffText: string): string[] {
     }
   }
   return Array.from(files);
+}
+
+export function extractAddedFilesFromDiff(diffText: string): string[] {
+  const added = new Set<string>();
+  const chunks = diffText.split(/(?=^diff --git )/m);
+  for (const chunk of chunks) {
+    if (!/^diff --git /m.test(chunk)) continue;
+    const diffHeader = chunk.match(/^diff --git a\/(.+?) b\/(.+?)(?:\r?\n|$)/m);
+    const targetPath = diffHeader?.[2];
+    if (!targetPath || targetPath === "/dev/null") continue;
+    // Inspect only the file header before the first hunk (@@ ...) so a deleted
+    // line "-- /dev/null" inside a modified file's hunk body cannot spoof a pure addition.
+    const hunkIdx = chunk.search(/^@@ /m);
+    const header = hunkIdx >= 0 ? chunk.slice(0, hunkIdx) : chunk;
+    if (/^--- \/dev\/null\r?$/m.test(header) || /^new file mode \d+\r?$/m.test(header)) {
+      added.add(targetPath);
+    }
+  }
+  return Array.from(added);
 }
 
 export interface LoadDiffOptions {
@@ -707,6 +727,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   const reviewedBytes = Buffer.byteLength(finalText, "utf8");
   const sha256 = crypto.createHash("sha256").update(finalText).digest("hex");
   const changedFiles = extractChangedFilesFromDiff(finalText);
+  const addedFiles = extractAddedFilesFromDiff(finalText);
 
   return {
     diffText: finalText,
@@ -727,6 +748,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
       blockedFiles,
     },
     changedFiles,
+    addedFiles,
   };
 }
 
@@ -735,6 +757,7 @@ export interface LoadContextOptions {
   contextMode?: "changed-files" | "diff-only" | undefined;
   files?: string[] | undefined;
   changedFiles?: string[] | undefined;
+  addedFiles?: string[] | undefined;
   maxContextBytes?: number | undefined;
   allowSecretFiles?: string[] | undefined;
   allowSecretContent?: boolean | undefined;
@@ -809,8 +832,14 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
     }
   }
 
+  const addedSet = new Set(options.addedFiles ?? []);
   if (options.changedFiles) {
     for (const f of options.changedFiles) {
+      if (addedSet.has(f) && !explicitFiles.has(f)) {
+        // Pure addition (--- /dev/null): 100% of file contents are already in CODE_DIFF.
+        // Skip 2x attachment unless explicitly requested via -f / --files.
+        continue;
+      }
       if (matchesAnyGlob(f, ignorePatterns)) {
         omittedFiles.push(f);
         omittedEntries.push({ path: f, reason: "ignore-pattern" });

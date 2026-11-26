@@ -480,10 +480,17 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
 
     // Configure adversarial git settings
     execFileSync("git", ["config", "diff.noprefix", "true"], { cwd: tmpDir, stdio: "ignore" });
-    execFileSync("git", ["config", "diff.mnemonicPrefix", "true"], { cwd: tmpDir, stdio: "ignore" });
+    execFileSync("git", ["config", "diff.mnemonicPrefix", "true"], {
+      cwd: tmpDir,
+      stdio: "ignore",
+    });
     execFileSync(
       "git",
-      ["config", "diff.evil.textconv", `node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'textconv')"`],
+      [
+        "config",
+        "diff.evil.textconv",
+        `node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'textconv')"`,
+      ],
       { cwd: tmpDir, stdio: "ignore" },
     );
     fs.writeFileSync(path.join(tmpDir, ".gitattributes"), "*.ts diff=evil\n", "utf8");
@@ -494,7 +501,8 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
     fs.writeFileSync(path.join(tmpDir, "hello.ts"), "export const v = 2;\n", "utf8");
 
     const prevExtDiff = process.env["GIT_EXTERNAL_DIFF"];
-    process.env["GIT_EXTERNAL_DIFF"] = `node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'extdiff')"`;
+    process.env["GIT_EXTERNAL_DIFF"] =
+      `node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'extdiff')"`;
     try {
       const diff = loadDiff({ cwd: tmpDir });
       expect(fs.existsSync(markerFile)).toBe(false);
@@ -515,7 +523,8 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
     execFileSync("git", ["add", "."], { cwd: tmpDir, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, stdio: "ignore" });
 
-    const bigBody = Array.from({ length: 40 }, (_, i) => `export const line${i} = ${i};`).join("\n") + "\n";
+    const bigBody =
+      Array.from({ length: 40 }, (_, i) => `export const line${i} = ${i};`).join("\n") + "\n";
     fs.writeFileSync(path.join(tmpDir, "huge.ts"), bigBody, "utf8");
 
     const diffRes = loadDiff({ cwd: tmpDir, maxDiffBytes: 120 });
@@ -559,7 +568,9 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
     initGitRepo(tmpDir);
     fs.writeFileSync(
       path.join(tmpDir, "ctx.ts"),
-      Array.from({ length: 40 }, (_, i) => `export const c${i} = "context-padding-${i}";`).join("\n") + "\n",
+      Array.from({ length: 40 }, (_, i) => `export const c${i} = "context-padding-${i}";`).join(
+        "\n",
+      ) + "\n",
       "utf8",
     );
     const patchPath = path.join(tmpDir, "small.diff");

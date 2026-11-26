@@ -1,20 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { corroborate, Evidence, Ledger, Adjudication } from "dissent";
-import type {
-  LoadedDiffResult,
-  LoadedContextResult,
-  OmittedFileEntry,
-} from "../context-loader.js";
+import type { LoadedDiffResult, LoadedContextResult, OmittedFileEntry } from "../context-loader.js";
 import type { ResolvedPreset, PresetGateRule } from "../presets.js";
 import type { LoadedSchemaResult, SchemaPreflightResult } from "../schema-loader.js";
 import type { ModelResolverDeps, ParsedWitnessRoute } from "../models.js";
-import type { CostEstimate, ModelPricingEntry } from "../pricing.js";
+import type { CostEstimate, ModelPricingEntry, PoolBudgets } from "../pricing.js";
 import type { CheckRunResult } from "../check-runner.js";
 import type { ConsistencyWarning } from "../consistency.js";
 import { EXIT_CODES, type CliStatus, type ExitCode } from "../exit-codes.js";
 import { buildErrorEnvelope, type CliErrorCode } from "../errors.js";
-import type { RepoConfig } from "../config.js";
+import type { ByteLimitCapKey, RepoConfig } from "../config.js";
 
 export interface CommonHandlerDeps {
   cwd?: string | undefined;
@@ -71,6 +67,8 @@ export interface ReviewOptions {
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
   repoConfig?: RepoConfig | undefined;
+  repoConfigTrusted?: boolean | undefined;
+  untrustedCapKeys?: ByteLimitCapKey[] | undefined;
   configOverrides?: string[] | undefined;
 }
 
@@ -102,6 +100,8 @@ export interface AskOptions {
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
   repoConfig?: RepoConfig | undefined;
+  repoConfigTrusted?: boolean | undefined;
+  untrustedCapKeys?: ByteLimitCapKey[] | undefined;
   configOverrides?: string[] | undefined;
 }
 
@@ -241,6 +241,9 @@ export type ResolvedInputState =
       contextRes: LoadedContextResult;
       allBlocked: string[];
       reviewOpts: ReviewOptions;
+      poolBudgets?: PoolBudgets | undefined;
+      effectiveDiffLimitBytes: number;
+      effectiveContextLimitBytes: number;
     }
   | {
       kind: "ask";
@@ -248,6 +251,8 @@ export type ResolvedInputState =
       cmdContext: string;
       contextRes: LoadedContextResult;
       askOpts: AskOptions;
+      poolBudgets?: PoolBudgets | undefined;
+      effectiveContextLimitBytes: number;
     }
   | {
       kind: "adjudicate";
@@ -280,6 +285,8 @@ export interface SchemaPresetState {
         options?: string[] | undefined;
       }
     | undefined;
+  normalizedSchema?: Record<string, unknown> | undefined;
+  normalizedSchemaBytes: number;
   aiSchema: LoadedSchemaResult["aiSchema"] | undefined;
   compare: unknown;
   strictCoverage: boolean;
@@ -289,6 +296,7 @@ export interface SchemaPresetState {
 
 export interface RoutesState {
   parsedRoutes: ParsedWitnessRoute[];
+  effectiveRoutes: ParsedWitnessRoute[];
   matchedAuthorRoutes: string[];
   excludeAuthor: boolean;
   authorExclusionMatched: boolean;

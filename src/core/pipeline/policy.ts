@@ -34,7 +34,8 @@ export function resolvePolicy(
     }
     runtime.format = rawFormat as "text" | "json";
     runtime.gating = true;
-    runtime.configOverrides = rev.configOverrides;
+    const configOverridesCopy = rev.configOverrides ? [...rev.configOverrides] : undefined;
+    runtime.configOverrides = configOverridesCopy;
 
     const rawContextMode = rev.contextMode ?? "changed-files";
     if (!VALID_CONTEXT_MODES.has(rawContextMode)) {
@@ -93,7 +94,7 @@ export function resolvePolicy(
         worktree: Boolean(rev.worktree),
         saveLedger: rev.saveLedger,
         requireOfflineReceipt: false,
-        configOverrides: rev.configOverrides,
+        configOverrides: configOverridesCopy,
       },
     };
   }
@@ -112,7 +113,8 @@ export function resolvePolicy(
     }
     runtime.format = rawFormat as "text" | "json";
     runtime.gating = false;
-    runtime.configOverrides = ask.configOverrides;
+    const configOverridesCopy = ask.configOverrides ? [...ask.configOverrides] : undefined;
+    runtime.configOverrides = configOverridesCopy;
 
     if (
       ask.cmdTimeout !== undefined &&
@@ -154,7 +156,7 @@ export function resolvePolicy(
         worktree: false,
         saveLedger: undefined,
         requireOfflineReceipt: false,
-        configOverrides: ask.configOverrides,
+        configOverrides: configOverridesCopy,
       },
     };
   }

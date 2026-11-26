@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { resolveGitRoot, resolveRealPathWithFallback } from "./context-loader.js";
+import { SOFT_SINGLE_PROMPT_CAP_BYTES } from "./pricing.js";
 
 export const MAX_CONFIG_BYTES = 64 * 1024; // 64 KB
 
@@ -27,12 +28,15 @@ export const RepoConfigSchema = z
 
 export type RepoConfig = z.infer<typeof RepoConfigSchema>;
 
+export type ByteLimitCapKey = "maxDiffBytes" | "maxContextBytes";
+
 export interface LoadedConfig {
   config: RepoConfig;
   configPath?: string | undefined;
   isRepoConfig: boolean;
   trusted: boolean;
   configOverrides: string[];
+  untrustedCapKeys: ByteLimitCapKey[];
 }
 
 const FORBIDDEN_UNTRUSTED_KEYS: Array<keyof RepoConfig> = [
@@ -63,8 +67,8 @@ const BUILTIN_CAP_CEILINGS: Record<(typeof CAP_KEYS)[number], number> = {
   maxRetries: 0,
   maxConcurrency: 4,
   maxOutputTokens: 4096,
-  maxDiffBytes: 120_000,
-  maxContextBytes: 120_000,
+  maxDiffBytes: SOFT_SINGLE_PROMPT_CAP_BYTES,
+  maxContextBytes: SOFT_SINGLE_PROMPT_CAP_BYTES,
 };
 
 function isPathInsideRoot(rootDir: string, targetPath: string): boolean {
@@ -155,6 +159,8 @@ export function loadConfig(options: {
   trustRepoConfig?: boolean | undefined;
   explicitConfigPath?: string | undefined;
   globalConfigPath?: string | undefined;
+  poolDiffLimitBytes?: number | undefined;
+  poolContextLimitBytes?: number | undefined;
 }): LoadedConfig {
   const cwd = options.cwd ?? process.cwd();
   const repoRoot = options.repoRoot ?? resolveGitRoot(cwd);
@@ -171,6 +177,7 @@ export function loadConfig(options: {
       isRepoConfig: false,
       trusted: true,
       configOverrides: [],
+      untrustedCapKeys: [],
     };
   }
 
@@ -181,6 +188,7 @@ export function loadConfig(options: {
 
   const sanitized: RepoConfig = { ...globalConfig };
   const configOverrides: string[] = [];
+  const untrustedCapKeys: ByteLimitCapKey[] = [];
 
   for (const [key, val] of Object.entries(rawConfig)) {
     if (val === undefined) continue;
@@ -210,8 +218,25 @@ export function loadConfig(options: {
     // Monotonic resource/spend cap ceiling for untrusted repo configs
     if ((CAP_KEYS as readonly string[]).includes(key) && !trusted) {
       const capKey = key as (typeof CAP_KEYS)[number];
-      const baselineCeiling = globalConfig[capKey] ?? BUILTIN_CAP_CEILINGS[capKey];
+      const poolCeiling =
+        capKey === "maxDiffBytes"
+          ? options.poolDiffLimitBytes
+          : capKey === "maxContextBytes"
+            ? options.poolContextLimitBytes
+            : undefined;
+      const globalCeiling = globalConfig[capKey];
+      const baselineCeiling =
+        poolCeiling !== undefined
+          ? Math.min(globalCeiling ?? Infinity, poolCeiling)
+          : (globalCeiling ?? BUILTIN_CAP_CEILINGS[capKey]);
       const numVal = val as number;
+      if (capKey === "maxDiffBytes" || capKey === "maxContextBytes") {
+        // Untrusted byte caps act strictly as Math.min(untrustedValue, computedPoolLimit)
+        // in the pipeline unless clamped directly back to a trusted global ceiling.
+        if (globalCeiling === undefined || numVal < globalCeiling) {
+          untrustedCapKeys.push(capKey);
+        }
+      }
       if (numVal > baselineCeiling) {
         configOverrides.push(
           `[BLOCKED] ${capKey}: clamped ${numVal} to ceiling ${baselineCeiling} (requires --trust-repo-config)`,
@@ -251,5 +276,6 @@ export function loadConfig(options: {
     isRepoConfig,
     trusted,
     configOverrides,
+    untrustedCapKeys,
   };
 }

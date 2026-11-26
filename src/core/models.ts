@@ -7,12 +7,6 @@ export const DEFAULT_MODEL_POOL = [
   "zai/glm-4.7-flash",
 ];
 
-export const CODING_MODEL_POOL = [
-  "openai/gpt-5.1-codex-mini",
-  "deepseek/deepseek-v3.1",
-  "alibaba/qwen3-coder-next",
-];
-
 const DISALLOWED_LABELS = new Set([
   "__proto__",
   "constructor",

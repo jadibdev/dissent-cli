@@ -29,6 +29,7 @@ import { dispatch } from "./pipeline/dispatch.js";
 import { analyze } from "./pipeline/analyze.js";
 import { runAdjudicationStage } from "./pipeline/adjudicate.js";
 import { serialize } from "./pipeline/serialize.js";
+import { computePoolBudgets, type PoolBudgets } from "./pricing.js";
 
 export type {
   CommonHandlerDeps,
@@ -77,14 +78,50 @@ export async function runPipeline(
   if (!policyRes.ok) return policyRes.failure;
   const policy = policyRes.value;
 
-  const inputRes = await resolveInput(mode, options, policy, runtime);
-  if (!inputRes.ok) return inputRes.failure;
+  let inputRes: Awaited<ReturnType<typeof resolveInput>>;
+  let schemaRes: ReturnType<typeof resolveSchemaPreset>;
+  let routesRes: ReturnType<typeof resolveRoutes>;
 
-  const schemaRes = resolveSchemaPreset(inputRes.value, policy, runtime);
-  if (!schemaRes.ok) return schemaRes.failure;
+  if (mode === "adjudicate") {
+    inputRes = await resolveInput(mode, options, policy, runtime);
+    if (!inputRes.ok) return inputRes.failure;
+    const adjInput = inputRes.value;
+    if (adjInput.kind !== "adjudicate") {
+      throw new Error("Expected adjudicate input state in adjudicate mode.");
+    }
+    schemaRes = resolveSchemaPresetForAdjudication(
+      {
+        isEnvelope: adjInput.isEnvelope,
+        envelopePreset: adjInput.envelopePreset,
+        hadExplicitNullGate: adjInput.hadExplicitNullGate,
+        presetFlag: adjInput.adjudicateOpts.preset,
+      },
+      runtime,
+    );
+    if (!schemaRes.ok) return schemaRes.failure;
 
-  const routesRes = resolveRoutes(inputRes.value, runtime);
-  if (!routesRes.ok) return routesRes.failure;
+    routesRes = resolveRoutes(mode, options, runtime);
+    if (!routesRes.ok) return routesRes.failure;
+  } else {
+    schemaRes = resolveSchemaPreset(mode, options as ReviewOptions | AskOptions, policy, runtime);
+    if (!schemaRes.ok) return schemaRes.failure;
+
+    routesRes = resolveRoutes(mode, options, runtime);
+    if (!routesRes.ok) return routesRes.failure;
+
+    const instructionsBytes = schemaRes.value.resolvedPreset?.instructions
+      ? Buffer.byteLength(schemaRes.value.resolvedPreset.instructions, "utf8")
+      : 0;
+    const poolBudgets: PoolBudgets = computePoolBudgets({
+      routes: routesRes.value.effectiveRoutes,
+      instructionsBytes,
+      normalizedSchemaBytes: schemaRes.value.normalizedSchemaBytes,
+      maxOutputTokens: policy.maxOutputTokens,
+    });
+
+    inputRes = await resolveInput(mode, options, policy, runtime, poolBudgets);
+    if (!inputRes.ok) return inputRes.failure;
+  }
 
   const promptState = buildPrompt(inputRes.value, schemaRes.value);
 
@@ -361,6 +398,7 @@ export async function adjudicateStoredRun(
     schemaRes.value,
     {
       parsedRoutes: [],
+      effectiveRoutes: [],
       matchedAuthorRoutes: [],
       excludeAuthor: false,
       authorExclusionMatched: true,

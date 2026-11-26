@@ -74,6 +74,7 @@ export async function preflightBudget(
   const perWitnessInputTokens = estimateInputTokensPerWitness(
     promptState.prompt,
     promptState.instructions,
+    schemaState.normalizedSchemaBytes,
   );
   if (policy.maxInputTokens !== undefined && perWitnessInputTokens > policy.maxInputTokens) {
     return fail(
@@ -85,7 +86,9 @@ export async function preflightBudget(
     );
   }
 
-  const routeStrings = routesState.parsedRoutes.map((r) => `${r.scheme}:${r.route}`);
+  const activeRoutes =
+    routesState.effectiveRoutes.length > 0 ? routesState.effectiveRoutes : routesState.parsedRoutes;
+  const routeStrings = activeRoutes.map((r) => `${r.scheme}:${r.route}`);
   let livePricing: Record<string, ModelPricingEntry> | undefined;
   let estimate = estimateRunCost({
     routes: routeStrings,
@@ -156,15 +159,37 @@ export async function preflightBudget(
           )
         : input.contextRes.omittedFiles;
 
+    const schemaTokens =
+      input.poolBudgets?.schemaTokens ?? Math.ceil(schemaState.normalizedSchemaBytes / 3);
     const dryRunOutput =
       input.kind === "review"
         ? {
             dryRun: true,
             routes: routesState.parsedRoutes,
+            effectiveRoutes: routesState.effectiveRoutes,
             keyPresence,
             contextFiles: input.contextRes.contextFiles,
             contextBytes: input.contextRes.contextBytes,
             diff: { ...input.diffRes.meta, omittedFiles: mergedOmitted },
+            limits: {
+              limitingModel: input.poolBudgets?.limitingModel ?? null,
+              limitingContextWindow: input.poolBudgets?.limitingContextWindow ?? null,
+              fallbackUsed: input.poolBudgets?.fallbackUsed ?? false,
+              unknownWindowModels: input.poolBudgets?.unknownWindowModels ?? [],
+              instructionsTokens: input.poolBudgets?.instructionsTokens ?? 0,
+              schemaTokens,
+              maxOutputTokens: policy.maxOutputTokens,
+              overheadTokens: input.poolBudgets?.overheadTokens ?? 0,
+              inputBudgetBytes: input.poolBudgets?.inputBudgetBytes ?? 0,
+              diffLimitBytes: input.effectiveDiffLimitBytes,
+              contextLimitBytes: input.effectiveContextLimitBytes,
+              diffBytes: input.diffRes.meta.totalBytes,
+              diffOverrunBytes: Math.max(
+                0,
+                input.diffRes.meta.totalBytes - input.diffRes.meta.limitBytes,
+              ),
+              wouldTruncateDiff: input.diffRes.meta.truncated,
+            },
             blockedFiles: input.allBlocked,
             omittedFiles: mergedOmitted,
             unavailableContextFiles: input.contextRes.unavailableContextFiles,
@@ -183,9 +208,23 @@ export async function preflightBudget(
         : {
             dryRun: true,
             routes: routesState.parsedRoutes,
+            effectiveRoutes: routesState.effectiveRoutes,
             keyPresence,
             contextFiles: input.contextRes.contextFiles,
             contextBytes: input.contextRes.contextBytes,
+            limits: {
+              limitingModel: input.poolBudgets?.limitingModel ?? null,
+              limitingContextWindow: input.poolBudgets?.limitingContextWindow ?? null,
+              fallbackUsed: input.poolBudgets?.fallbackUsed ?? false,
+              unknownWindowModels: input.poolBudgets?.unknownWindowModels ?? [],
+              instructionsTokens: input.poolBudgets?.instructionsTokens ?? 0,
+              schemaTokens,
+              maxOutputTokens: policy.maxOutputTokens,
+              overheadTokens: input.poolBudgets?.overheadTokens ?? 0,
+              inputBudgetBytes: input.poolBudgets?.inputBudgetBytes ?? 0,
+              diffLimitBytes: input.poolBudgets?.diffLimitBytes ?? 0,
+              contextLimitBytes: input.effectiveContextLimitBytes,
+            },
             blockedFiles: input.contextRes.blockedFiles,
             omittedFiles: mergedOmitted,
             preset: {

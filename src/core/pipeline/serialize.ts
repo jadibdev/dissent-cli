@@ -88,6 +88,12 @@ export function serialize(
       totalBytes: input.diffRes.meta.totalBytes,
       reviewedBytes: input.diffRes.meta.reviewedBytes,
       limitBytes: input.diffRes.meta.limitBytes,
+      ...(input.poolBudgets?.limitingModel !== undefined
+        ? { limitingModel: input.poolBudgets.limitingModel }
+        : {}),
+      ...(input.poolBudgets?.limitingContextWindow !== undefined
+        ? { limitingContextWindow: input.poolBudgets.limitingContextWindow }
+        : {}),
       context: {
         attachedBytes: input.contextRes.contextBytes,
         truncated: input.contextRes.truncated,

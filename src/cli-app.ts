@@ -134,6 +134,10 @@ export function createCli(deps: CliDeps = {}): Command {
     )
     .option("--strict-coverage", "Require 100% field comparison coverage")
     .option("--include-lockfiles", "Include lockfile diffs in review payload")
+    .option(
+      "--no-noise-reduction",
+      "Disable mechanical noise reduction (git rename detection and pure-rename omission)",
+    )
     .option("--save-ledger <path>", "Save full JSON envelope/ledger to file")
     .option("--option <choice>", "Custom architecture-decision option (repeatable)", collectList)
     .option("--author-model <id>", "Author model to exclude from review witnesses")
@@ -225,6 +229,7 @@ export function createCli(deps: CliDeps = {}): Command {
         maxContextBytes: cmdOpts.maxContextBytes,
         allowTruncate: cmdOpts.allowTruncate,
         includeLockfiles: cmdOpts.includeLockfiles,
+        noNoiseReduction: cmdOpts.noiseReduction === false,
         strictFillRequired: cmdOpts.strictFillRequired,
         strictCoverage: cmdOpts.strictCoverage,
         saveLedger: cmdOpts.saveLedger,

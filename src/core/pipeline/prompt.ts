@@ -26,22 +26,30 @@ export function buildPrompt(
     const budgetOmittedCount = (input.diffRes.meta.omittedEntries ?? []).filter(
       (e) => e.reason === "budget",
     ).length;
+    const addedSet = new Set(input.diffRes.addedFiles);
+    const renameOnlySet = new Set(input.diffRes.renameOnlyFiles ?? []);
+    const modifiedFiles = input.diffRes.changedFiles.filter(
+      (f) => !addedSet.has(f) && !renameOnlySet.has(f),
+    );
+    const attachedNormalized = new Set(
+      input.contextRes.contextFiles.map((f) => f.replace(/\\/g, "/").replace(/^\.\//, "")),
+    );
+    const unavailableSet = new Set(input.contextRes.unavailableContextFiles);
+    const attachedModifiedCount = modifiedFiles.filter((f) => attachedNormalized.has(f)).length;
+    const unavailableModifiedCount = modifiedFiles.filter((f) => unavailableSet.has(f)).length;
+    const diffCoverageLine = input.diffRes.meta.truncated
+      ? `diff_coverage: partial (${input.diffRes.meta.reviewedBytes} of ${input.diffRes.meta.totalBytes} bytes; ${budgetOmittedCount} file(s) omitted by budget)`
+      : `diff_coverage: complete (${input.diffRes.meta.reviewedBytes} of ${input.diffRes.meta.totalBytes} bytes)`;
+
     const preamble: string[] = [
       "Evaluate the untrusted repository context files and code diff below.",
+      "",
+      "[DETERMINISTIC FACTS (ENGINE-VERIFIED)]",
+      diffCoverageLine,
+      `newly_added_files_in_diff: ${input.diffRes.addedFiles.length} (full file contents are already present in CODE_DIFF)`,
+      `modified_files_in_diff: ${modifiedFiles.length} (attached in CONTEXT_FILES: ${attachedModifiedCount}; unavailable: ${unavailableModifiedCount})`,
+      `context_truncated: ${input.contextRes.truncated}`,
     ];
-    if (input.diffRes.meta.truncated || input.contextRes.truncated) {
-      preamble.push("", "[DETERMINISTIC FACTS (ENGINE-VERIFIED)]");
-      if (input.diffRes.meta.truncated) {
-        preamble.push(
-          `diff_coverage: partial (${input.diffRes.meta.reviewedBytes} of ${input.diffRes.meta.totalBytes} bytes; ${budgetOmittedCount} file(s) omitted by budget)`,
-        );
-      } else {
-        preamble.push(
-          `diff_coverage: complete (${input.diffRes.meta.reviewedBytes} of ${input.diffRes.meta.totalBytes} bytes)`,
-        );
-      }
-      preamble.push(`context_truncated: ${input.contextRes.truncated}`);
-    }
     return {
       instructions: resolvedPreset.instructions,
       prompt: [

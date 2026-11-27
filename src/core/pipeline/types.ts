@@ -54,6 +54,7 @@ export interface ReviewOptions {
   maxContextBytes?: number | undefined;
   allowTruncate?: boolean | undefined;
   includeLockfiles?: boolean | undefined;
+  noNoiseReduction?: boolean | undefined;
   saveLedger?: string | undefined;
   allowSecretFiles?: string[] | undefined;
   allowSecretContent?: boolean | undefined;

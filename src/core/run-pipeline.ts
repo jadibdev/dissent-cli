@@ -292,6 +292,7 @@ export async function adjudicateStoredRun(
         staged: input.target === "staged",
         base: input.target === "base" ? input.base : undefined,
         includeLockfiles: input.diffOptions?.includeLockfiles,
+        noNoiseReduction: input.diffOptions?.noNoiseReduction,
         maxDiffBytes: input.diffOptions?.maxDiffBytes,
       });
       if (currentDiff.meta.sha256 !== input.diffSha) {
@@ -328,6 +329,7 @@ export async function adjudicateStoredRun(
             cwd: effectiveCwd,
             pr: input.prNumber,
             includeLockfiles: input.diffOptions?.includeLockfiles,
+            noNoiseReduction: input.diffOptions?.noNoiseReduction,
             maxDiffBytes: input.diffOptions?.maxDiffBytes,
           });
           if (prDiff.meta.sha256 !== input.diffSha) {

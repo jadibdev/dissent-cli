@@ -256,6 +256,12 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
           .describe("Inline JSON Schema object (max 64KB, no remote $ref)"),
         files: z.array(z.string()).optional().describe("Explicit context files within workspace"),
         contextMode: z.enum(["changed-files", "diff-only"]).optional(),
+        noNoiseReduction: z
+          .boolean()
+          .optional()
+          .describe(
+            "Disable mechanical noise reduction (git rename detection and pure-rename omission)",
+          ),
         models: z.array(z.string()).optional(),
         authorModel: z.string().optional(),
         check: z
@@ -323,6 +329,7 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
           schema: inlineSchemaStr,
           files: args.files,
           contextMode: args.contextMode,
+          noNoiseReduction: args.noNoiseReduction,
           models: args.models,
           authorModel: args.authorModel,
           check: args.check,
@@ -375,6 +382,7 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
             sourceSha256: res.envelope?.diff?.sourceSha256,
             diffOptions: {
               includeLockfiles: reviewOpts.includeLockfiles,
+              noNoiseReduction: reviewOpts.noNoiseReduction,
               maxDiffBytes:
                 res.envelope?.diff?.limitBytes ??
                 reviewOpts.maxDiffBytes ??

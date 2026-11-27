@@ -63,6 +63,7 @@ function resolveEffectiveByteLimit(params: {
   cliValue: number | undefined;
   repoConfigValue: number | undefined;
   isUntrustedRepoCap: boolean;
+  unknownWindow?: boolean | undefined;
   defaultLimitBytes: number;
   hardCeilingBytes: number;
   policy: PipelinePolicy;
@@ -74,6 +75,7 @@ function resolveEffectiveByteLimit(params: {
     cliValue,
     repoConfigValue,
     isUntrustedRepoCap,
+    unknownWindow,
     defaultLimitBytes,
     hardCeilingBytes,
     policy,
@@ -82,6 +84,14 @@ function resolveEffectiveByteLimit(params: {
 
   if (cliValue !== undefined) {
     if (cliValue > hardCeilingBytes) {
+      if (unknownWindow) {
+        if (!policy.quiet) {
+          runtime.writeErr(
+            `[limits] ${flagName} (${cliValue}) exceeds conservative 120 KB fallback (${hardCeilingBytes}) for unknown context window; honouring explicit CLI override.\n`,
+          );
+        }
+        return cliValue;
+      }
       if (!policy.quiet) {
         runtime.writeErr(
           `[limits] ${flagName} (${cliValue}) exceeds pool input budget (${hardCeilingBytes}); clamping to ${hardCeilingBytes}.\n`,
@@ -248,6 +258,7 @@ export async function resolveInput(
       cliValue: rev.maxDiffBytes,
       repoConfigValue: rev.repoConfig?.maxDiffBytes,
       isUntrustedRepoCap: isUntrustedRevCap("maxDiffBytes"),
+      unknownWindow: Boolean(poolBudgets?.fallbackUsed),
       defaultLimitBytes: poolBudgets?.diffLimitBytes ?? FALLBACK_MAX_DIFF_BYTES,
       hardCeilingBytes: poolBudgets
         ? poolBudgets.fallbackUsed
@@ -268,6 +279,7 @@ export async function resolveInput(
         patchFile: rev.patchFile,
         stdin: rev.stdin,
         includeLockfiles: rev.includeLockfiles,
+        noNoiseReduction: rev.noNoiseReduction,
         maxDiffBytes: effectiveDiffLimitBytes,
         allowSecretFiles: rev.allowSecretFiles,
         ignorePatterns: rev.repoConfig?.ignorePatterns,
@@ -404,6 +416,7 @@ export async function resolveInput(
       cliValue: rev.maxContextBytes,
       repoConfigValue: rev.repoConfig?.maxContextBytes,
       isUntrustedRepoCap: isUntrustedRevCap("maxContextBytes"),
+      unknownWindow: Boolean(poolBudgets?.fallbackUsed),
       defaultLimitBytes: computedContextLimit,
       hardCeilingBytes: computedContextLimit,
       policy,
@@ -418,6 +431,7 @@ export async function resolveInput(
         files: rev.files,
         changedFiles: diffRes.changedFiles,
         addedFiles: diffRes.addedFiles,
+        renameOnlyFiles: diffRes.renameOnlyFiles,
         maxContextBytes: effectiveContextLimitBytes,
         allowSecretFiles: rev.allowSecretFiles,
         allowSecretContent: rev.allowSecretContent,

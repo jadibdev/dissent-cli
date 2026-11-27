@@ -44,16 +44,6 @@ export function checkWitnessConsistency(
           "Logical contradiction: 'securityConcern' is true but 'hasBlockingIssue' is false.",
       });
     }
-    if (rec["contextSufficient"] === false && rec["hasBlockingIssue"] === false) {
-      warnings.push({
-        witnessLabel,
-        presetId,
-        field: "contextSufficient",
-        code: "insufficient-context-cleared",
-        message:
-          "Logical contradiction: 'contextSufficient' is false but 'hasBlockingIssue' is false.",
-      });
-    }
     if (
       rec["hasBlockingIssue"] === true &&
       typeof rec["blockingIssues"] === "string" &&
@@ -110,16 +100,6 @@ export function checkWitnessConsistency(
         presetId,
         field: "category",
         message: `Logical contradiction: 'hasVulnerability' is false but 'category' is '${rec["category"]}'.`,
-      });
-    }
-    if (rec["contextSufficient"] === false && rec["hasBlockingIssue"] === false) {
-      warnings.push({
-        witnessLabel,
-        presetId,
-        field: "contextSufficient",
-        code: "insufficient-context-cleared",
-        message:
-          "Logical contradiction: 'contextSufficient' is false but 'hasBlockingIssue' is false.",
       });
     }
     if (

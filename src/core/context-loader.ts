@@ -219,6 +219,7 @@ export interface LoadedDiffResult {
   meta: DiffMetadata;
   changedFiles: string[];
   addedFiles: string[];
+  renameOnlyFiles: string[];
 }
 
 export interface LoadedContextResult {
@@ -266,6 +267,48 @@ export function stripLockfilesFromDiff(
   }
 
   return { stripped: remaining.join(""), omittedFiles, omittedEntries };
+}
+
+export function isPureRenameChunk(chunk: string): boolean {
+  if (!/^diff --git /m.test(chunk)) return false;
+  // Any content hunk, binary patch, or file mode/permission change is NOT a pure rename.
+  if (/^@@ /m.test(chunk)) return false;
+  if (/^(?:old|new) mode /m.test(chunk)) return false;
+  if (/^(?:GIT binary patch|Binary files )/m.test(chunk)) return false;
+  return (
+    /^similarity index 100%\r?$/m.test(chunk) &&
+    /^rename from .+/m.test(chunk) &&
+    /^rename to .+/m.test(chunk)
+  );
+}
+
+export function extractPureRenamesFromDiff(diffText: string): {
+  renameOnlyFiles: string[];
+  omittedEntries: OmittedFileEntry[];
+} {
+  const fileDiffs = diffText.split(/(?=^diff --git )/m);
+  const renameOnlyFiles: string[] = [];
+  const omittedEntries: OmittedFileEntry[] = [];
+
+  for (const chunk of fileDiffs) {
+    if (!chunk.trim()) continue;
+    if (isPureRenameChunk(chunk)) {
+      const renameToMatch = chunk.match(/^rename to (.+?)(?:\r?\n|$)/m);
+      const chunkPaths = extractDiffChunkPaths(chunk);
+      const targetPath =
+        renameToMatch?.[1]?.trim() ?? chunkPaths[chunkPaths.length - 1] ?? chunkPaths[0];
+      if (targetPath) {
+        renameOnlyFiles.push(targetPath);
+        omittedEntries.push({
+          path: targetPath,
+          reason: "rename-only",
+          bytes: Buffer.byteLength(chunk, "utf8"),
+        });
+      }
+    }
+  }
+
+  return { renameOnlyFiles: Array.from(new Set(renameOnlyFiles)), omittedEntries };
 }
 
 export function filterSecretsFromDiff(
@@ -459,6 +502,7 @@ export interface LoadDiffOptions {
   patchFile?: string | undefined;
   stdin?: boolean | undefined;
   includeLockfiles?: boolean | undefined;
+  noNoiseReduction?: boolean | undefined;
   maxDiffBytes?: number | undefined;
   allowSecretFiles?: string[] | undefined;
   ignorePatterns?: string[] | undefined;
@@ -470,6 +514,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   const maxDiffBytes = options.maxDiffBytes ?? 120_000;
   const allowSecretFiles = options.allowSecretFiles ?? [];
   const ignorePatterns = options.ignorePatterns ?? [];
+  const renameFlag = options.noNoiseReduction ? "--no-renames" : "--find-renames=50%";
 
   let rawDiff = "";
   let target: DiffMetadata["target"] = "working-tree";
@@ -566,16 +611,20 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     } catch {
       throw new Error(`Invalid or unknown base ref '${options.base}'.`);
     }
-    rawDiff = execFileSync("git", [...HARDENED_GIT_DIFF_PREFIX, `${options.base}...HEAD`], {
-      cwd: gitRoot,
-      maxBuffer: MAX_GIT_BUFFER,
-      stdio: ["ignore", "pipe", "pipe"],
-    }).toString("utf8");
+    rawDiff = execFileSync(
+      "git",
+      [...HARDENED_GIT_DIFF_PREFIX, renameFlag, `${options.base}...HEAD`],
+      {
+        cwd: gitRoot,
+        maxBuffer: MAX_GIT_BUFFER,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    ).toString("utf8");
     baseSha = tryRevParse(`${options.base}^{commit}`) ?? options.base;
     headSha = tryRevParse("HEAD");
   } else if (options.staged) {
     target = "staged";
-    rawDiff = execFileSync("git", [...HARDENED_GIT_DIFF_PREFIX, "--cached"], {
+    rawDiff = execFileSync("git", [...HARDENED_GIT_DIFF_PREFIX, renameFlag, "--cached"], {
       cwd: gitRoot,
       maxBuffer: MAX_GIT_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
@@ -585,7 +634,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   } else {
     target = "working-tree";
     try {
-      rawDiff = execFileSync("git", [...HARDENED_GIT_DIFF_PREFIX, "HEAD"], {
+      rawDiff = execFileSync("git", [...HARDENED_GIT_DIFF_PREFIX, renameFlag, "HEAD"], {
         cwd: gitRoot,
         maxBuffer: MAX_GIT_BUFFER,
         stdio: ["ignore", "pipe", "pipe"],
@@ -662,6 +711,15 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     omittedFiles = Array.from(new Set(omittedFiles));
   }
 
+  // 2b. Record pure rename-only entries (similarity index 100%, no hunks or mode changes).
+  // Keep the compact 4-line rename header in CODE_DIFF (already collapsed by --find-renames=50%),
+  // record reason: "rename-only" (partial: false), and skip attaching their unchanged bodies in loadContext.
+  if (!options.noNoiseReduction) {
+    const renameResult = extractPureRenamesFromDiff(diffClean);
+    omittedFiles = Array.from(new Set([...omittedFiles, ...renameResult.renameOnlyFiles]));
+    omittedEntries.push(...renameResult.omittedEntries);
+  }
+
   // 3. Measure against maxDiffBytes & truncate on diff --git file boundaries
   const totalBytes = Buffer.byteLength(diffClean, "utf8");
   let truncated = untrackedTruncated;
@@ -728,6 +786,9 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
   const sha256 = crypto.createHash("sha256").update(finalText).digest("hex");
   const changedFiles = extractChangedFilesFromDiff(finalText);
   const addedFiles = extractAddedFilesFromDiff(finalText);
+  const finalRenameOnlyFiles = options.noNoiseReduction
+    ? []
+    : extractPureRenamesFromDiff(finalText).renameOnlyFiles;
 
   return {
     diffText: finalText,
@@ -749,6 +810,7 @@ export function loadDiff(options: LoadDiffOptions = {}): LoadedDiffResult {
     },
     changedFiles,
     addedFiles,
+    renameOnlyFiles: finalRenameOnlyFiles,
   };
 }
 
@@ -758,6 +820,7 @@ export interface LoadContextOptions {
   files?: string[] | undefined;
   changedFiles?: string[] | undefined;
   addedFiles?: string[] | undefined;
+  renameOnlyFiles?: string[] | undefined;
   maxContextBytes?: number | undefined;
   allowSecretFiles?: string[] | undefined;
   allowSecretContent?: boolean | undefined;
@@ -833,11 +896,13 @@ export function loadContext(options: LoadContextOptions = {}): LoadedContextResu
   }
 
   const addedSet = new Set(options.addedFiles ?? []);
+  const renameOnlySet = new Set(options.renameOnlyFiles ?? []);
   if (options.changedFiles) {
     for (const f of options.changedFiles) {
-      if (addedSet.has(f) && !explicitFiles.has(f)) {
-        // Pure addition (--- /dev/null): 100% of file contents are already in CODE_DIFF.
-        // Skip 2x attachment unless explicitly requested via -f / --files.
+      if ((addedSet.has(f) || renameOnlySet.has(f)) && !explicitFiles.has(f)) {
+        // Pure addition (--- /dev/null) is already 100% in CODE_DIFF;
+        // pure rename-only (similarity index 100%) has no content edits.
+        // Skip implicit attachment unless explicitly requested via -f / --files.
         continue;
       }
       if (matchesAnyGlob(f, ignorePatterns)) {

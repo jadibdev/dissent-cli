@@ -241,7 +241,7 @@ export function computePoolBudgets(params: {
       schemaTokens,
       maxOutputTokens,
       overheadTokens: instructionsTokens + schemaTokens + maxOutputTokens + 1024,
-      inputBudgetBytes: FALLBACK_MAX_DIFF_BYTES,
+      inputBudgetBytes: FALLBACK_MAX_DIFF_BYTES + FALLBACK_MAX_CONTEXT_BYTES,
       diffLimitBytes: FALLBACK_MAX_DIFF_BYTES,
       warnings,
     };
@@ -271,6 +271,9 @@ export function computeContextLimitBytes(
   poolBudgets: PoolBudgets,
   actualReviewedDiffBytes: number,
 ): number {
+  if (poolBudgets.fallbackUsed) {
+    return FALLBACK_MAX_CONTEXT_BYTES;
+  }
   return Math.max(0, poolBudgets.inputBudgetBytes - Math.max(0, actualReviewedDiffBytes));
 }
 

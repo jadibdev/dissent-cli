@@ -414,7 +414,7 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
         allowTruncate: true,
         format: "json",
       },
-      { cwd: tmpDir, stdout: () => {}, stderr: () => {} },
+      { cwd: tmpDir, env: {}, stdout: () => {}, stderr: () => {} },
     );
     expect(resPastCut.exitCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
     expect(resPastCut.envelope?.error?.code).toBe("secret-content");
@@ -444,7 +444,7 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
         patchFile: patchInLockfile,
         format: "json",
       },
-      { cwd: tmpDir, stdout: () => {}, stderr: () => {} },
+      { cwd: tmpDir, env: {}, stdout: () => {}, stderr: () => {} },
     );
     expect(resInLock.exitCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
     expect(resInLock.envelope?.error?.code).toBe("secret-content");
@@ -468,7 +468,7 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
         maxContextBytes: 300,
         format: "json",
       },
-      { cwd: tmpDir, stdout: () => {}, stderr: () => {} },
+      { cwd: tmpDir, env: {}, stdout: () => {}, stderr: () => {} },
     );
     expect(resCtxSecret.exitCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
     expect(resCtxSecret.envelope?.error?.code).toBe("secret-content");

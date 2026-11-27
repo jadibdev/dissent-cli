@@ -65,7 +65,6 @@ function resolveEffectiveByteLimit(params: {
   isUntrustedRepoCap: boolean;
   defaultLimitBytes: number;
   hardCeilingBytes: number;
-  allowTruncate: boolean;
   policy: PipelinePolicy;
   runtime: PipelineRuntime;
 }): number {
@@ -77,13 +76,12 @@ function resolveEffectiveByteLimit(params: {
     isUntrustedRepoCap,
     defaultLimitBytes,
     hardCeilingBytes,
-    allowTruncate,
     policy,
     runtime,
   } = params;
 
   if (cliValue !== undefined) {
-    if (cliValue > hardCeilingBytes && !allowTruncate) {
+    if (cliValue > hardCeilingBytes) {
       if (!policy.quiet) {
         runtime.writeErr(
           `[limits] ${flagName} (${cliValue}) exceeds pool input budget (${hardCeilingBytes}); clamping to ${hardCeilingBytes}.\n`,
@@ -106,7 +104,7 @@ function resolveEffectiveByteLimit(params: {
       }
       return clamped;
     }
-    if (repoConfigValue > hardCeilingBytes && !allowTruncate) {
+    if (repoConfigValue > hardCeilingBytes) {
       if (!policy.quiet) {
         runtime.writeErr(
           `[limits] config ${key} (${repoConfigValue}) exceeds pool input budget (${hardCeilingBytes}); clamping to ${hardCeilingBytes}.\n`,
@@ -251,8 +249,11 @@ export async function resolveInput(
       repoConfigValue: rev.repoConfig?.maxDiffBytes,
       isUntrustedRepoCap: isUntrustedRevCap("maxDiffBytes"),
       defaultLimitBytes: poolBudgets?.diffLimitBytes ?? FALLBACK_MAX_DIFF_BYTES,
-      hardCeilingBytes: poolBudgets?.inputBudgetBytes ?? FALLBACK_MAX_DIFF_BYTES,
-      allowTruncate: policy.allowTruncate,
+      hardCeilingBytes: poolBudgets
+        ? poolBudgets.fallbackUsed
+          ? FALLBACK_MAX_DIFF_BYTES
+          : poolBudgets.inputBudgetBytes
+        : FALLBACK_MAX_DIFF_BYTES,
       policy,
       runtime,
     });
@@ -405,7 +406,6 @@ export async function resolveInput(
       isUntrustedRepoCap: isUntrustedRevCap("maxContextBytes"),
       defaultLimitBytes: computedContextLimit,
       hardCeilingBytes: computedContextLimit,
-      allowTruncate: policy.allowTruncate,
       policy,
       runtime,
     });
@@ -589,7 +589,6 @@ export async function resolveInput(
       isUntrustedRepoCap: isUntrustedAskCap,
       defaultLimitBytes: computedAskContextLimit,
       hardCeilingBytes: computedAskContextLimit,
-      allowTruncate: policy.allowTruncate,
       policy,
       runtime,
     });

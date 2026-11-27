@@ -9,6 +9,7 @@ import { main } from "./cli-app.js";
 import { handleReview, handleAsk } from "./core/handlers.js";
 import {
   OFFLINE_MODEL_PRICING,
+  FALLBACK_MAX_CONTEXT_BYTES,
   FALLBACK_MAX_DIFF_BYTES,
   SOFT_SINGLE_PROMPT_CAP_BYTES,
   computePoolBudgets,
@@ -175,7 +176,7 @@ describe("PR 2: dynamic pool limits, schema-aware token estimator & pure-additio
     expect(known.diffLimitBytes).toBe(SOFT_SINGLE_PROMPT_CAP_BYTES);
     expect(computeContextLimitBytes(known, 50_000)).toBe(279_712);
 
-    // Direct local model (ollama) triggers 120 KB fallback + warning
+    // Direct local model (ollama) triggers 120 KB diff + 120 KB independent context fallback + warning
     const directLocal = computePoolBudgets({
       routes: ["openai/gpt-4o-mini", "direct:ollama/qwen2.5-coder:7b"],
       instructionsBytes: 600,
@@ -184,12 +185,58 @@ describe("PR 2: dynamic pool limits, schema-aware token estimator & pure-additio
     });
     expect(directLocal.fallbackUsed).toBe(true);
     expect(directLocal.diffLimitBytes).toBe(FALLBACK_MAX_DIFF_BYTES);
-    expect(directLocal.inputBudgetBytes).toBe(FALLBACK_MAX_DIFF_BYTES);
+    expect(directLocal.inputBudgetBytes).toBe(FALLBACK_MAX_DIFF_BYTES + FALLBACK_MAX_CONTEXT_BYTES);
+    // A 110 KB diff on an unknown model must NOT starve context to 10 KB
+    expect(computeContextLimitBytes(directLocal, 110_000)).toBe(FALLBACK_MAX_CONTEXT_BYTES);
     expect(directLocal.unknownWindowModels).toEqual(["direct:ollama/qwen2.5-coder:7b"]);
     expect(directLocal.warnings[0]).toContain(
       "unknown context window for direct:ollama/qwen2.5-coder:7b",
     );
     expect(directLocal.warnings[0]).toContain("120 KB fallback");
+  });
+
+  it("2.3: unknown-model fallback keeps independent 120 KB context budget on a 110 KB diff", async () => {
+    initGitRepo(tmpDir);
+    // Commit helper.ts (~28 KB) so it is context-only, not part of the working-tree diff
+    const extraCtxBody = "export const ctxLine = 'y';\n".repeat(1000); // ~28 KB
+    fs.writeFileSync(path.join(tmpDir, "helper.ts"), extraCtxBody, "utf8");
+    execFileSync("git", ["add", "helper.ts"], { cwd: tmpDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "add helper"], { cwd: tmpDir, stdio: "ignore" });
+
+    // ~108 KB modified diff on existing.ts (fits inside 120 KB diff fallback)
+    const bigDiffBody =
+      Array.from({ length: 1020 }, (_, i) => `export const d_${i} = "${"x".repeat(80)}";`).join(
+        "\n",
+      ) + "\n";
+    fs.writeFileSync(path.join(tmpDir, "existing.ts"), bigDiffBody, "utf8");
+
+    let dryOut = "";
+    let dryErr = "";
+    const code = await main(
+      [
+        "review",
+        "--dry-run",
+        "--models",
+        "openai/gpt-4o-mini,direct:ollama/qwen2.5-coder:7b",
+        "-f",
+        "helper.ts",
+      ],
+      {
+        cwd: tmpDir,
+        stdout: (m) => (dryOut += m),
+        stderr: (m) => (dryErr += m),
+      },
+    );
+    expect(code).toBe(EXIT_CODES.CLEAN);
+    const parsed = JSON.parse(dryOut);
+    expect(parsed.limits.fallbackUsed).toBe(true);
+    expect(parsed.diff.totalBytes).toBeGreaterThan(100_000);
+    expect(parsed.diff.totalBytes).toBeLessThan(FALLBACK_MAX_DIFF_BYTES);
+    expect(parsed.limits.diffLimitBytes).toBe(FALLBACK_MAX_DIFF_BYTES);
+    expect(parsed.limits.contextLimitBytes).toBe(FALLBACK_MAX_CONTEXT_BYTES);
+    expect(parsed.contextFiles).toContain("helper.ts");
+    expect(parsed.contextBytes).toBeGreaterThan(20_000);
+    expect(dryErr).toContain("[limits] unknown context window for direct:ollama/qwen2.5-coder:7b");
   });
 
   it("2.1 & 2.3: surviving routes after --author-model exclusion drive the pool window and --max-diff-bytes clamp", async () => {
@@ -250,7 +297,8 @@ describe("PR 2: dynamic pool limits, schema-aware token estimator & pure-additio
     expect(parsed2.limits.diffLimitBytes).toBe(500_000);
     expect(errWithExcl).not.toContain("[limits]");
 
-    // With --allow-truncate, explicit --max-diff-bytes 500000 bypasses clamp even on 128k pool
+    // --allow-truncate NEVER disables the pool safety ceiling: --max-diff-bytes 2000000 and
+    // --max-context-bytes 2000000 still clamp to the 128k pool budget with [limits] warnings.
     let outAllowTrunc = "";
     let errAllowTrunc = "";
     const code3 = await main(
@@ -260,7 +308,9 @@ describe("PR 2: dynamic pool limits, schema-aware token estimator & pure-additio
         "--models",
         "openai/gpt-4o-mini,google/gemini-2.5-flash",
         "--max-diff-bytes",
-        "500000",
+        "2000000",
+        "--max-context-bytes",
+        "2000000",
         "--allow-truncate",
       ],
       {
@@ -271,8 +321,11 @@ describe("PR 2: dynamic pool limits, schema-aware token estimator & pure-additio
     );
     expect(code3).toBe(EXIT_CODES.CLEAN);
     const parsed3 = JSON.parse(outAllowTrunc);
-    expect(parsed3.limits.diffLimitBytes).toBe(500_000);
-    expect(errAllowTrunc).not.toContain("clamping");
+    expect(parsed3.limits.diffLimitBytes).toBe(parsed3.limits.inputBudgetBytes);
+    expect(parsed3.limits.diffLimitBytes).toBeLessThan(500_000);
+    expect(parsed3.limits.contextLimitBytes).toBeLessThanOrEqual(parsed3.limits.inputBudgetBytes);
+    expect(errAllowTrunc).toContain("[limits] --max-diff-bytes (2000000)");
+    expect(errAllowTrunc).toContain("[limits] --max-context-bytes (2000000)");
   });
 
   it("2.3: untrusted .dissentrc.json acts strictly as Math.min(untrusted, computedPoolLimit) and cannot raise above global or pool ceiling", async () => {

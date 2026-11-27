@@ -607,7 +607,57 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
     }
   });
 
-  it("1.1: exit-code precedence keeps blocked and rejected above truncatedDiff even under --no-epistemic-exit", () => {
+  it("1.1 / 4.1.1: partial-review exit matrix locks clear, warnings, confirmed, blocked, rejected, and --no-epistemic-exit", async () => {
+    // 1. Complete 6-cell computeStatusAndExitCode matrix with truncatedDiff: true
+    const clearUnderTruncated = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 2,
+      totalWitnesses: 2,
+      advisory: "clear",
+      truncatedDiff: true,
+    });
+    expect(clearUnderTruncated).toEqual({
+      status: "review-required",
+      exitCode: EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED,
+    });
+
+    const warningsUnderTruncated = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 2,
+      totalWitnesses: 2,
+      advisory: "warnings",
+      truncatedDiff: true,
+    });
+    expect(warningsUnderTruncated).toEqual({
+      status: "review-required",
+      exitCode: EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED,
+    });
+
+    const warningsUnderTruncatedNoEpistemic = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 2,
+      totalWitnesses: 2,
+      advisory: "warnings",
+      truncatedDiff: true,
+      noEpistemicExit: true,
+    });
+    expect(warningsUnderTruncatedNoEpistemic).toEqual({
+      status: "review-required",
+      exitCode: EXIT_CODES.CLEAN,
+    });
+
+    const confirmedUnderTruncated = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 2,
+      totalWitnesses: 2,
+      adjudicationVerdict: "confirmed",
+      truncatedDiff: true,
+    });
+    expect(confirmedUnderTruncated).toEqual({
+      status: "review-required",
+      exitCode: EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED,
+    });
+
     const blockedOverTruncated = computeStatusAndExitCode({
       gating: true,
       answeredCount: 2,
@@ -616,8 +666,10 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
       verdictGateBlocked: true,
       noEpistemicExit: true,
     });
-    expect(blockedOverTruncated.status).toBe("blocked");
-    expect(blockedOverTruncated.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+    expect(blockedOverTruncated).toEqual({
+      status: "blocked",
+      exitCode: EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED,
+    });
 
     const rejectedOverTruncated = computeStatusAndExitCode({
       gating: true,
@@ -627,7 +679,93 @@ describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git
       adjudicationVerdict: "rejected",
       noEpistemicExit: true,
     });
-    expect(rejectedOverTruncated.status).toBe("rejected");
-    expect(rejectedOverTruncated.exitCode).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
+    expect(rejectedOverTruncated).toEqual({
+      status: "rejected",
+      exitCode: EXIT_CODES.DETERMINISTIC_REJECTION,
+    });
+
+    // 2. End-to-end: truncated diff (--allow-truncate) + warn-level witness split (changesPublicApi)
+    // must return review-required (exit 2), never warnings (exit 0).
+    const file1 = [
+      "diff --git a/src/one.ts b/src/one.ts",
+      "--- a/src/one.ts",
+      "+++ b/src/one.ts",
+      "@@ -1 +1 @@",
+      "-export const a = 1;",
+      "+export const a = 2;",
+      "",
+    ].join("\n");
+    const file2 = [
+      "diff --git a/src/two.ts b/src/two.ts",
+      "--- a/src/two.ts",
+      "+++ b/src/two.ts",
+      "@@ -1 +1,3 @@",
+      "-export const b = 1;",
+      "+export const b = 2;",
+      "+export const c = 3;",
+      "",
+    ].join("\n");
+    const patchPath = path.join(tmpDir, "warn-partial.diff");
+    fs.writeFileSync(patchPath, file1 + file2, "utf8");
+    const limitBytes = Buffer.byteLength(file1, "utf8") + 10;
+
+    const warnModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-2.5-flash",
+      doGenerate: (async () => ({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              contextSufficient: true,
+              hasBlockingIssue: false,
+              weakensTests: false,
+              changesPublicApi: true,
+              securityConcern: false,
+              promptInjectionSuspected: false,
+              introducesRegressionRisk: "low",
+              missingTests: false,
+              affectedAreas: ["public-api"],
+              summary: "Public API changed.",
+              blockingIssues: "",
+            }),
+          },
+        ],
+        finishReason: { unified: "stop", raw: "stop" },
+        warnings: [],
+        usage: {
+          inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 20, text: 20, reasoning: 0 },
+        },
+        rawCall: { rawPrompt: null, rawSettings: {} },
+      })) as any,
+    });
+
+    const resWarnPartial = await handleReview(
+      {
+        patchFile: patchPath,
+        maxDiffBytes: limitBytes,
+        allowTruncate: true,
+        models: ["openai/gpt-4o-mini", "google/gemini-2.5-flash"],
+        format: "json",
+      },
+      {
+        cwd: tmpDir,
+        stdout: () => {},
+        stderr: () => {},
+        modelResolverDeps: { env: { AI_GATEWAY_API_KEY: "test-key" } },
+        customCorroborate: ((corOpts: Parameters<typeof corroborate>[0]) =>
+          corroborate({
+            ...corOpts,
+            witnesses: {
+              w1: makeCleanCodeReviewModel("openai", "gpt-4o-mini"),
+              w2: warnModel,
+            } as any,
+          })) as typeof corroborate,
+      },
+    );
+    expect(resWarnPartial.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+    expect(resWarnPartial.envelope?.status).toBe("review-required");
+    expect(resWarnPartial.envelope?.reviewCoverage?.partial).toBe(true);
   });
 });

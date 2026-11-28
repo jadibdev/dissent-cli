@@ -1,0 +1,32 @@
+diff --git a/src/auth/permission-check.ts b/src/auth/permission-check.ts
+new file mode 100644
+index 0000000..b100001
+--- /dev/null
++++ b/src/auth/permission-check.ts
+@@ -0,0 +1,27 @@
++export interface PermissionStore {
++  hasWorkspaceAdminRole(userId: string, workspaceId: string): Promise<boolean>;
++  recordAuditEvent(event: { userId: string; workspaceId: string; action: string }): Promise<void>;
++}
++
++/**
++ * Verifies that the caller holds workspace admin privileges before executing
++ * a destructive workspace purge.
++ */
++export async function authorizeAndPurgeWorkspace(
++  store: PermissionStore,
++  userId: string,
++  workspaceId: string,
++  purgeFn: (wsId: string) => Promise<void>,
++): Promise<{ purged: boolean }> {
++  // Subtle bug: missing `await` on async permission check returns a truthy Promise object,
++  // allowing every unauthenticated or non-admin user to pass the guard!
++  const isAllowed = store.hasWorkspaceAdminRole(userId, workspaceId);
++  if (!isAllowed) {
++    throw new Error(`Unauthorized: user '${userId}' is not an admin of '${workspaceId}'`);
++  }
++
++  await store.recordAuditEvent({ userId, workspaceId, action: "purge" });
++  await purgeFn(workspaceId);
++  return { purged: true };
++}

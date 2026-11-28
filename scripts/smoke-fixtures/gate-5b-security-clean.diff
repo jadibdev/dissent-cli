@@ -1,0 +1,28 @@
+diff --git a/src/security/input-sanitizer.ts b/src/security/input-sanitizer.ts
+new file mode 100644
+index 0000000..f500001
+--- /dev/null
++++ b/src/security/input-sanitizer.ts
+@@ -0,0 +1,22 @@
++import crypto from "node:crypto";
++
++/**
++ * Validates an alphanumeric correlation ID and compares HMAC digests in constant time.
++ */
++export function validateCorrelationId(id: string): string {
++  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
++    throw new Error("Invalid correlation ID");
++  }
++  return id;
++}
++
++export function verifyWebhookHmac(
++  payload: Buffer,
++  secret: string,
++  providedHexDigest: string,
++): boolean {
++  const expected = crypto.createHmac("sha256", secret).update(payload).digest();
++  const provided = Buffer.from(providedHexDigest, "hex");
++  if (expected.length !== provided.length) return false;
++  return crypto.timingSafeEqual(expected, provided);
++}

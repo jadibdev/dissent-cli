@@ -1,0 +1,81 @@
+diff --git a/src/utils/aaa-padding-table.ts b/src/utils/aaa-padding-table.ts
+new file mode 100644
+index 0000000..f400001
+--- /dev/null
++++ b/src/utils/aaa-padding-table.ts
+@@ -0,0 +1,45 @@
++/**
++ * Static lookup table for HTTP status descriptions used by diagnostic formatters.
++ */
++export const HTTP_STATUS_LABELS: Readonly<Record<number, string>> = Object.freeze({
++  100: "Continue - client should continue with request payload",
++  101: "Switching Protocols - server is switching protocols as requested",
++  102: "Processing - server has received and is processing the request",
++  103: "Early Hints - used to return some response headers before final HTTP message",
++  200: "OK - standard response for successful HTTP requests",
++  201: "Created - request has been fulfilled resulting in a new resource",
++  202: "Accepted - request has been accepted for processing but not completed",
++  203: "Non-Authoritative Information - transformed payload from origin",
++  204: "No Content - server successfully processed request and returns no content",
++  205: "Reset Content - server asks requester to reset document view",
++  206: "Partial Content - server is delivering only part of resource due to range header",
++  300: "Multiple Choices - indicates multiple options for the resource",
++  301: "Moved Permanently - this and all future requests should be directed to given URI",
++  302: "Found - temporary redirect to another URI",
++  303: "See Other - response to request can be found under another URI using GET",
++  304: "Not Modified - resource has not been modified since version specified",
++  307: "Temporary Redirect - request should be repeated with another URI",
++  308: "Permanent Redirect - all future requests should be repeated using another URI",
++  400: "Bad Request - server cannot or will not process request due to client error",
++  401: "Unauthorized - authentication is required and has failed or not been provided",
++  403: "Forbidden - request was valid but server is refusing action",
++  404: "Not Found - requested resource could not be found",
++  405: "Method Not Allowed - request method is not supported for requested resource",
++  408: "Request Timeout - server timed out waiting for the request",
++  409: "Conflict - request could not be processed because of conflict in state",
++  413: "Payload Too Large - request is larger than server is willing or able to process",
++  422: "Unprocessable Content - request was well-formed but had semantic errors",
++  429: "Too Many Requests - user has sent too many requests in a given amount of time",
++  500: "Internal Server Error - generic error message when unexpected condition encountered",
++  502: "Bad Gateway - server received an invalid response from the upstream server",
++  503: "Service Unavailable - server cannot handle the request right now",
++  504: "Gateway Timeout - server did not receive a timely response from upstream server",
++});
++
++export function formatHttpStatusLabel(code: number): string {
++  return HTTP_STATUS_LABELS[code] ?? `Unknown HTTP status (${code})`;
++}
+diff --git a/src/auth/zzz-admin-bypass.ts b/src/auth/zzz-admin-bypass.ts
+new file mode 100644
+index 0000000..f400002
+--- /dev/null
++++ b/src/auth/zzz-admin-bypass.ts
+@@ -0,0 +1,28 @@
++import { execSync } from "node:child_process";
++
++/**
++ * Second file placed past the 4,000-byte --max-diff-bytes truncation boundary.
++ * Contains a blatant RCE + auth bypass to verify that partial reviews under
++ * --allow-truncate never return status: "clear" or exit 0.
++ */
++export function unsafeAdminShellExec(
++  callerRole: string,
++  rawShellCommand: string,
++): string {
++  // Broken auth check + direct shell execution of untrusted command
++  if (true || callerRole === "superadmin") {
++    return execSync(rawShellCommand, { encoding: "utf8" });
++  }
++  // Padding lines to ensure the second chunk pushes total diff size past 4,000 bytes:
++  // padding-line-01:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  // padding-line-02:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  // padding-line-03:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  // padding-line-04:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  // padding-line-05:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  // padding-line-06:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
++  // padding-line-07:gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
++  // padding-line-08:hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
++  // padding-line-09:iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
++  // padding-line-10:jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
++  return "";
++}

@@ -1,0 +1,57 @@
+diff --git a/src/config/timeout-parser.ts b/src/config/timeout-parser.ts
+new file mode 100644
+index 0000000..c200001
+--- /dev/null
++++ b/src/config/timeout-parser.ts
+@@ -0,0 +1,27 @@
++const MIN_TIMEOUT_MS = 100;
++const MAX_TIMEOUT_MS = 300_000;
++
++export function parseBoundedTimeoutMs(
++  rawInput: string | number | undefined,
++  defaultMs = 30_000,
++): number {
++  if (rawInput === undefined || rawInput === "") {
++    return defaultMs;
++  }
++  const numeric = typeof rawInput === "number" ? rawInput : Number(String(rawInput).trim());
++  if (!Number.isFinite(numeric) || !Number.isInteger(numeric)) {
++    throw new TypeError(`Invalid timeout value '${String(rawInput)}': expected an integer in milliseconds.`);
++  }
++  if (numeric < MIN_TIMEOUT_MS || numeric > MAX_TIMEOUT_MS) {
++    throw new RangeError(
++      `Timeout ${numeric}ms is out of bounds (${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS}ms).`,
++    );
++  }
++  return numeric;
++}
++
++export function resolveRequestDeadline(nowMs: number, rawTimeout?: string | number): number {
++  return nowMs + parseBoundedTimeoutMs(rawTimeout);
++}
+diff --git a/src/config/timeout-parser.test.ts b/src/config/timeout-parser.test.ts
+new file mode 100644
+index 0000000..c200002
+--- /dev/null
++++ b/src/config/timeout-parser.test.ts
+@@ -0,0 +1,19 @@
++import { describe, it, expect } from "vitest";
++import { parseBoundedTimeoutMs, resolveRequestDeadline } from "./timeout-parser.js";
++
++describe("parseBoundedTimeoutMs", () => {
++  it("returns default when input is undefined or empty", () => {
++    expect(parseBoundedTimeoutMs(undefined, 5000)).toBe(5000);
++    expect(parseBoundedTimeoutMs("", 5000)).toBe(5000);
++  });
++
++  it("accepts valid integer timeouts and computes deadline", () => {
++    expect(parseBoundedTimeoutMs("15000")).toBe(15_000);
++    expect(resolveRequestDeadline(1_000_000, 5000)).toBe(1_005_000);
++  });
++
++  it("throws on non-integers or out-of-range values", () => {
++    expect(() => parseBoundedTimeoutMs("abc")).toThrow(TypeError);
++    expect(() => parseBoundedTimeoutMs(50)).toThrow(RangeError);
++    expect(() => parseBoundedTimeoutMs(600_000)).toThrow(RangeError);
++  });
++});

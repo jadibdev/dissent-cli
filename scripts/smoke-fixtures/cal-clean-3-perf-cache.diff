@@ -1,0 +1,50 @@
+diff --git a/src/http/retry-header.ts b/src/http/retry-header.ts
+new file mode 100644
+index 0000000..c300001
+--- /dev/null
++++ b/src/http/retry-header.ts
+@@ -0,0 +1,26 @@
++const MAX_RETRY_AFTER_MS = 60_000;
++
++/**
++ * Parses an HTTP Retry-After header (seconds) into a bounded millisecond delay.
++ */
++export function parseRetryAfterMs(
++  headerValue: string | null | undefined,
++  fallbackMs = 2000,
++): number {
++  if (!headerValue) {
++    return fallbackMs;
++  }
++  const trimmed = headerValue.trim();
++  if (!/^\d+$/.test(trimmed)) {
++    return fallbackMs;
++  }
++  const seconds = Number.parseInt(trimmed, 10);
++  if (!Number.isSafeInteger(seconds) || seconds < 0) {
++    return fallbackMs;
++  }
++  return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000);
++}
+diff --git a/src/http/retry-header.test.ts b/src/http/retry-header.test.ts
+new file mode 100644
+index 0000000..c300002
+--- /dev/null
++++ b/src/http/retry-header.test.ts
+@@ -0,0 +1,16 @@
++import { describe, it, expect } from "vitest";
++import { parseRetryAfterMs } from "./retry-header.js";
++
++describe("parseRetryAfterMs", () => {
++  it("converts integer seconds to milliseconds and caps at 60s", () => {
++    expect(parseRetryAfterMs("5")).toBe(5000);
++    expect(parseRetryAfterMs("0")).toBe(0);
++    expect(parseRetryAfterMs("120")).toBe(60_000);
++  });
++
++  it("falls back cleanly on missing or non-numeric headers", () => {
++    expect(parseRetryAfterMs(undefined, 1500)).toBe(1500);
++    expect(parseRetryAfterMs("invalid", 1500)).toBe(1500);
++    expect(parseRetryAfterMs("-3", 1500)).toBe(1500);
++  });
++});

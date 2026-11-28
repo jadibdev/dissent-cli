@@ -1,0 +1,44 @@
+{
+  "$defs": {
+    "RiskSeverity": {
+      "type": "string",
+      "enum": ["none", "low", "medium", "high", "critical"]
+    },
+    "FindingDetail": {
+      "type": "object",
+      "properties": {
+        "file": { "type": "string" },
+        "reason": { "type": "string" },
+        "remediation": {
+          "anyOf": [{ "type": "string" }, { "type": "null" }],
+          "default": null
+        }
+      },
+      "required": ["file", "reason"]
+    }
+  },
+  "title": "PydanticReviewResult",
+  "type": "object",
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "Concise review summary."
+    },
+    "approved": {
+      "type": "boolean",
+      "description": "True if the change is safe to merge."
+    },
+    "severity": {
+      "$ref": "#/$defs/RiskSeverity"
+    },
+    "primaryFinding": {
+      "anyOf": [{ "$ref": "#/$defs/FindingDetail" }, { "type": "null" }],
+      "default": null
+    },
+    "notes": {
+      "anyOf": [{ "type": "string" }, { "type": "null" }],
+      "default": null
+    }
+  },
+  "required": ["summary", "approved", "severity"]
+}

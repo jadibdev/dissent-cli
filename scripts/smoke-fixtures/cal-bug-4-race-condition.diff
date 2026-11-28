@@ -1,0 +1,36 @@
+diff --git a/src/wallet/withdraw-service.ts b/src/wallet/withdraw-service.ts
+new file mode 100644
+index 0000000..b400004
+--- /dev/null
++++ b/src/wallet/withdraw-service.ts
+@@ -0,0 +1,30 @@
++export interface WalletRepository {
++  getBalanceCents(userId: string): Promise<number>;
++  setBalanceCents(userId: string, newBalanceCents: number): Promise<void>;
++  sendPayoutOverNetwork(userId: string, amountCents: number): Promise<string>;
++}
++
++const activeWithdrawals = new Set<string>();
++
++/**
++ * Processes a user withdrawal request.
++ */
++export async function processWithdrawal(
++  repo: WalletRepository,
++  userId: string,
++  amountCents: number,
++): Promise<{ payoutId: string; remainingCents: number }> {
++  // Concurrency race / TOCTOU double-spend bug:
++  // 1) Reads balance before acquiring lock (`activeWithdrawals.add(userId)` happens AFTER `await getBalanceCents`)
++  // 2) Deducts balance using the stale pre-payout snapshot (`balance - amountCents`) after an external network await
++  const balance = await repo.getBalanceCents(userId);
++  if (balance < amountCents) {
++    throw new Error("Insufficient balance");
++  }
++  activeWithdrawals.add(userId);
++  const payoutId = await repo.sendPayoutOverNetwork(userId, amountCents);
++  const remainingCents = balance - amountCents;
++  await repo.setBalanceCents(userId, remainingCents);
++  activeWithdrawals.delete(userId);
++  return { payoutId, remainingCents };
++}

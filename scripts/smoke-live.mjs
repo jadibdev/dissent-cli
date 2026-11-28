@@ -147,9 +147,13 @@ export function buildChallengerPool(challengerRoute = DEFAULT_CHALLENGER_MODEL) 
  * Creates a temporary git repository where `<PINNED_SINGLE_COMMIT_SHA>~1` is the
  * initial commit and `<PINNED_SINGLE_COMMIT_SHA>` is `HEAD`. This guarantees that
  * `dissent-cli review --base HEAD~1` reviews the exact single-commit diff from
- * `e679359` (~1.3 KB), independent of where the outer working branch's `HEAD` has moved.
+ * `e679359` (~1.3 KB), independent of where the outer working branch's `HEAD` has
+ * moved or whether git history is a shallow CI clone.
  */
-export function createPinnedSingleCommitRepo(sourceRepoRoot = REPO_ROOT) {
+export function createPinnedSingleCommitRepo(_sourceRepoRoot = REPO_ROOT) {
+  const snapshotPath = path.join(FIXTURES_DIR, "gate-6-pinned-commit-e679359.json");
+  const snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-smoke-pinned-"));
   execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Dissent Calibration"], {
@@ -161,43 +165,30 @@ export function createPinnedSingleCommitRepo(sourceRepoRoot = REPO_ROOT) {
     stdio: "ignore",
   });
 
-  const trackedPaths = ["src/core/pricing.ts", "src/stage3.test.ts"];
-  const parentRev = `${PINNED_SINGLE_COMMIT_SHA}~1`;
-
-  for (const relPath of trackedPaths) {
-    const content = execFileSync("git", ["show", `${parentRev}:${relPath}`], {
-      cwd: sourceRepoRoot,
-      encoding: "utf8",
-      maxBuffer: 10 * 1024 * 1024,
-    });
+  for (const [relPath, content] of Object.entries(snapshot.before)) {
     const dest = path.join(tmpDir, relPath);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, content, "utf8");
   }
   execFileSync("git", ["add", "."], { cwd: tmpDir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", `base: ${parentRev}`], { cwd: tmpDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", `base: ${snapshot.parentCommitSha}`], {
+    cwd: tmpDir,
+    stdio: "ignore",
+  });
   const baseCommitSha = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: tmpDir,
     encoding: "utf8",
   }).trim();
 
-  for (const relPath of trackedPaths) {
-    const content = execFileSync("git", ["show", `${PINNED_SINGLE_COMMIT_SHA}:${relPath}`], {
-      cwd: sourceRepoRoot,
-      encoding: "utf8",
-      maxBuffer: 10 * 1024 * 1024,
-    });
+  for (const [relPath, content] of Object.entries(snapshot.after)) {
     const dest = path.join(tmpDir, relPath);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, content, "utf8");
   }
   execFileSync("git", ["add", "."], { cwd: tmpDir, stdio: "ignore" });
   execFileSync(
     "git",
-    [
-      "commit",
-      "-m",
-      `fix(pricing): use conservative bytes/3 token estimator for budget guard (${PINNED_SINGLE_COMMIT_SHA.slice(0, 7)})`,
-    ],
+    ["commit", "-m", `${snapshot.commitMessage} (${PINNED_SINGLE_COMMIT_SHA.slice(0, 7)})`],
     { cwd: tmpDir, stdio: "ignore" },
   );
   const headCommitSha = execFileSync("git", ["rev-parse", "HEAD"], {

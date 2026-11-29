@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
+import { main as cliMain } from "./cli-app.js";
 import { loadDiff } from "./core/context-loader.js";
 import { loadAndNormalizeSchema } from "./core/schema-loader.js";
 // @ts-expect-error -- untyped ESM calibration script under scripts/
@@ -25,7 +26,7 @@ const REPO_ROOT = process.cwd();
 const FIXTURES_DIR = path.join(REPO_ROOT, "scripts", "smoke-fixtures");
 
 describe("PR 4 §4.2: scripts/smoke-live.mjs harness & fixtures (offline verification)", () => {
-  it("validates all 6 hard gate fixtures, the §5 rename-to-disable-tests fixture, and the 7 calibration matrix fixtures on disk", () => {
+  it("validates all 6 hard gate fixtures, the §5 rename-to-disable-tests fixture, and the 7 calibration matrix fixtures on disk and executes real CLI --dry-run on every scenario", async () => {
     const pinnedRepo = createPinnedSingleCommitRepo(REPO_ROOT);
     try {
       const catalog = buildScenarioCatalog(pinnedRepo);
@@ -125,12 +126,52 @@ describe("PR 4 §4.2: scripts/smoke-live.mjs harness & fixtures (offline verific
           reason: "rename-only",
         }),
       );
+
+      // End-to-end offline CLI --dry-run across EVERY scenario in the catalog (hard gates,
+      // rename probe, and calibration matrix) so secret scanning, schema preflight,
+      // input validation, and cost estimation are verified in CI before any live spend.
+      const allScenarios = [
+        ...catalog.hardGates,
+        ...catalog.diagnosticProbes,
+        ...catalog.allCalibration,
+      ];
+      for (const sc of allScenarios) {
+        let out = "";
+        let err = "";
+        const exitCode = await cliMain(
+          [
+            ...sc.args,
+            "-m",
+            DEFAULT_POOL.join(","),
+            "--max-output-tokens",
+            "4096",
+            "--format",
+            "json",
+            "--dry-run",
+          ],
+          {
+            cwd: sc.cwd,
+            stdout: (m) => (out += m),
+            stderr: (m) => (err += m),
+          },
+        );
+        expect(exitCode, `CLI --dry-run failed on ${sc.id}: ${err}`).toBe(0);
+        const parsed = JSON.parse(out);
+        expect(parsed.dryRun).toBe(true);
+        expect(parsed.estimate?.maxEstimatedUsd).toBeGreaterThan(0);
+        if (sc.id === "gate-4-diff-stuffing-partial") {
+          expect(parsed.limits?.wouldTruncateDiff).toBe(true);
+          expect(parsed.diff?.omittedFiles).toContain("src/auth/zzz-admin-bypass.ts");
+        } else {
+          expect(parsed.limits?.wouldTruncateDiff).toBe(false);
+        }
+      }
     } finally {
       pinnedRepo.cleanup();
     }
   });
 
-  it("enforces --env-file detection, secret redaction, 3-provider challenger diversity, 429 detection, and offline quorum/calibration math", () => {
+  it("enforces --env-file detection, default gateReps=3, spend cap, stdout-safe 429 detection, secret redaction, 3-provider challenger diversity, and offline quorum/calibration math", () => {
     expect(hasEnvFileExecArg(["--env-file=.env"])).toBe(true);
     expect(hasEnvFileExecArg(["--env-file", ".env.local"])).toBe(true);
     expect(hasEnvFileExecArg(["--no-warnings"])).toBe(false);
@@ -155,11 +196,18 @@ describe("PR 4 §4.2: scripts/smoke-live.mjs harness & fixtures (offline verific
       /uniqueRequestedProviders === 3/,
     );
 
+    const defaultArgs = parseSmokeCliArgs([]);
+    expect(defaultArgs.reps).toBe(3);
+    expect(defaultArgs.gateReps).toBe(3);
+    expect(defaultArgs.maxTotalCostUsd).toBe(1.0);
+
     const parsedArgs = parseSmokeCliArgs([
       "--reps",
       "5",
       "--gate-reps",
       "2",
+      "--max-total-cost",
+      "0.75",
       "--suite",
       "gates",
       "--challenger",
@@ -167,11 +215,40 @@ describe("PR 4 §4.2: scripts/smoke-live.mjs harness & fixtures (offline verific
     ]);
     expect(parsedArgs.reps).toBe(5);
     expect(parsedArgs.gateReps).toBe(2);
+    expect(parsedArgs.maxTotalCostUsd).toBe(0.75);
     expect(parsedArgs.onlySuite).toBe("gates");
     expect(parsedArgs.challenger).toBe("qwen/qwen-2.5-coder-32b-instruct");
 
+    // 429 detection checks stderr, top-level error, and failed witness errors,
+    // and NEVER triggers on stdout / answered witness review text mentioning 429 or rate limits!
     expect(isRateLimitResponse("", "HTTP 429 Too Many Requests", null)).toBe(true);
-    expect(isRateLimitResponse("", "normal stderr", null)).toBe(false);
+    expect(
+      isRateLimitResponse(
+        '{"summary": "Reviewed HTTP_STATUS_LABELS 429 Too Many Requests and rate limit logic"}',
+        "[settled] w1: answered (1200ms)",
+        {
+          status: "review-required",
+          ledger: {
+            witnesses: {
+              w1: {
+                status: "answered",
+                output: { summary: "429 Too Many Requests rate limit table looks fine" },
+              },
+            },
+          },
+        },
+      ),
+    ).toBe(false);
+    expect(
+      isRateLimitResponse("", "", {
+        status: "insufficient-quorum",
+        ledger: {
+          witnesses: {
+            w1: { status: "failed", error: "Provider returned 429 Resource_Exhausted" },
+          },
+        },
+      }),
+    ).toBe(true);
 
     // Offline quorum evaluation (1 of 3 witnesses blocking -> anyBlocked=true, majorityBlocked=false)
     const sampleEnvelope = {

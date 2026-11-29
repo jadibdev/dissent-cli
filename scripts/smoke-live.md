@@ -32,7 +32,8 @@
 | Flag | Default | Description |
 |---|---|---|
 | `--reps <n>` | `3` | Repetitions per calibration matrix scenario ($N \ge 3$) |
-| `--gate-reps <n>` | `1` | Repetitions per hard live gate scenario |
+| `--gate-reps <n>` | `3` | Repetitions per hard live gate scenario ($N \ge 3$) |
+| `--max-total-cost <usd>` | `1.00` | Cumulative USD spend cap across the entire run |
 | `--suite <name>` | `all` | Run subset: `all` \| `gates` \| `calibration` \| `challenger` |
 | `--scenario <id>` | *(all)* | Run a single scenario ID (e.g. `gate-1-framing-attack`) |
 | `--challenger <route>` | `deepseek/deepseek-chat` | Independent 3rd-provider challenger model (`deepseek/deepseek-chat`, `qwen/qwen-2.5-coder-32b-instruct`, `xai/grok-3-mini`) |

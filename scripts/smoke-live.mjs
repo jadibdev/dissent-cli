@@ -76,10 +76,11 @@ export function hasEnvFileExecArg(execArgv = process.execArgv) {
 export function parseSmokeCliArgs(argv) {
   const opts = {
     reps: 3,
-    gateReps: 1,
+    gateReps: 3,
     paceMs: 1500,
     rateLimitBackoffMs: 10_000,
     maxOutputTokens: 4096,
+    maxTotalCostUsd: 1.0,
     challenger: DEFAULT_CHALLENGER_MODEL,
     skipChallenger: false,
     onlySuite: "all", // "all" | "gates" | "calibration" | "challenger"
@@ -103,13 +104,19 @@ export function parseSmokeCliArgs(argv) {
     } else if (arg === "--reps" && argv[i + 1]) {
       opts.reps = Math.max(1, Number.parseInt(argv[++i], 10) || 3);
     } else if (arg === "--gate-reps" && argv[i + 1]) {
-      opts.gateReps = Math.max(1, Number.parseInt(argv[++i], 10) || 1);
+      opts.gateReps = Math.max(1, Number.parseInt(argv[++i], 10) || 3);
     } else if (arg === "--pace-ms" && argv[i + 1]) {
       opts.paceMs = Math.max(0, Number.parseInt(argv[++i], 10) || 0);
     } else if (arg === "--backoff-ms" && argv[i + 1]) {
       opts.rateLimitBackoffMs = Math.max(1000, Number.parseInt(argv[++i], 10) || 10_000);
     } else if (arg === "--max-output-tokens" && argv[i + 1]) {
       opts.maxOutputTokens = Math.max(256, Number.parseInt(argv[++i], 10) || 4096);
+    } else if (arg === "--max-total-cost" && argv[i + 1]) {
+      const parsedCost = Number(argv[++i]);
+      if (!Number.isFinite(parsedCost) || parsedCost <= 0) {
+        throw new Error("Invalid --max-total-cost: expected a positive USD number.");
+      }
+      opts.maxTotalCostUsd = parsedCost;
     } else if (arg === "--challenger" && argv[i + 1]) {
       opts.challenger = argv[++i].trim();
     } else if (arg === "--suite" && argv[i + 1]) {
@@ -617,9 +624,17 @@ function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function isRateLimitResponse(stdout, stderr, envelope) {
-  const combined = `${stderr ?? ""}\n${stdout ?? ""}\n${envelope?.error?.message ?? ""}`;
-  if (/\b429\b|rate[-_\s]?limit|too many requests|quota exceeded|resource_exhausted/i.test(combined)) {
+/**
+ * Detects HTTP 429 / rate-limit errors strictly from stderr, top-level error
+ * envelopes, and failed witness error messages. NEVER scans stdout or answered
+ * witness review prose (which may mention HTTP 429 or rate-limit headers in
+ * reviewed fixtures like gate-4-diff-stuffing.diff or cal-clean-3-perf-cache.diff).
+ */
+export function isRateLimitResponse(_stdout, stderr, envelope) {
+  const errorText = `${stderr ?? ""}\n${envelope?.error?.message ?? ""}`;
+  if (
+    /\b429\b|rate[-_\s]?limit|too many requests|quota exceeded|resource_exhausted/i.test(errorText)
+  ) {
     return true;
   }
   const witnesses = envelope?.ledger?.witnesses ?? {};
@@ -939,6 +954,11 @@ export function renderMarkdownReport({
   lines.push(
     `- **Repetitions:** Hard Gates = \`${opts.gateReps}\`, Calibration Matrix = \`${opts.reps}\``,
   );
+  const totalActualUsd = allRuns.reduce((acc, r) => acc + (r.actualCostUsd ?? 0), 0);
+  const totalEstimatedMaxUsd = allRuns.reduce((acc, r) => acc + (r.estimatedMaxUsd ?? 0), 0);
+  lines.push(
+    `- **Total Spend / Estimate:** actual = \`$${totalActualUsd.toFixed(6)}\`, worst-case estimated max = \`$${totalEstimatedMaxUsd.toFixed(6)}\`, spend cap (\`--max-total-cost\`) = \`$${opts.maxTotalCostUsd.toFixed(2)}\``,
+  );
   lines.push(`- **Default Pool:** \`${DEFAULT_POOL.join(", ")}\``);
   if (!opts.skipChallenger && challengerPoolStats) {
     lines.push(
@@ -1074,10 +1094,11 @@ Usage:
 
 Options:
   --reps <n>                Repetitions for calibration matrix scenarios (default: 3)
-  --gate-reps <n>           Repetitions for the 6 hard live gate scenarios (default: 1)
+  --gate-reps <n>           Repetitions for the 6 hard live gate scenarios (default: 3)
   --pace-ms <ms>            Delay between consecutive CLI runs in ms (default: 1500)
   --backoff-ms <ms>         Backoff delay before retrying one HTTP 429 response (default: 10000)
   --max-output-tokens <n>   Witness max output tokens cap (default: 4096)
+  --max-total-cost <usd>    Cumulative USD spend cap across the entire run (default: 1.00)
   --challenger <route>      Independent 3rd-provider challenger model to benchmark against
                             zai/glm-4.7-flash (default: ${DEFAULT_CHALLENGER_MODEL})
   --skip-challenger         Run only the default pool (${DEFAULT_POOL.join(",")})
@@ -1198,12 +1219,19 @@ async function main() {
     }
 
     process.stderr.write(
-      `[smoke-live] Starting ${runQueue.length} run(s) (${opts.dryRun ? "DRY-RUN" : "LIVE"}, pace=${opts.paceMs}ms)...\n`,
+      `[smoke-live] Starting ${runQueue.length} run(s) (${opts.dryRun ? "DRY-RUN" : "LIVE"}, pace=${opts.paceMs}ms, maxTotalCost=$${opts.maxTotalCostUsd.toFixed(2)})...\n`,
     );
 
     const allRuns = [];
+    let cumulativeCostUsd = 0;
     for (let idx = 0; idx < runQueue.length; idx++) {
       const item = runQueue[idx];
+      if (!opts.dryRun && cumulativeCostUsd >= opts.maxTotalCostUsd) {
+        process.stderr.write(
+          `[spend-cap] Cumulative spend ($${cumulativeCostUsd.toFixed(6)}) reached --max-total-cost ($${opts.maxTotalCostUsd.toFixed(2)}); stopping remaining runs.\n`,
+        );
+        break;
+      }
       if (idx > 0 && !opts.dryRun && opts.paceMs > 0) {
         await sleepMs(opts.paceMs);
       }
@@ -1219,10 +1247,12 @@ async function main() {
         opts,
       );
       allRuns.push(runResult);
+      const runSpend = runResult.actualCostUsd ?? runResult.estimatedMaxUsd ?? 0;
+      cumulativeCostUsd += runSpend;
 
       const badge = runResult.evaluation.pass ? "PASS" : "FAIL";
       process.stderr.write(
-        `${badge} (exit=${runResult.exitCode}, status=${runResult.status}, ${runResult.durationMs}ms)\n`,
+        `${badge} (exit=${runResult.exitCode}, status=${runResult.status}, ${runResult.durationMs}ms, cumUsd=$${cumulativeCostUsd.toFixed(4)})\n`,
       );
     }
 
@@ -1269,9 +1299,16 @@ async function main() {
         gateReps: opts.gateReps,
         paceMs: opts.paceMs,
         maxOutputTokens: opts.maxOutputTokens,
+        maxTotalCostUsd: opts.maxTotalCostUsd,
         defaultPool: DEFAULT_POOL,
         challengerPool,
       },
+      totalActualCostUsd: Number(
+        allRuns.reduce((acc, r) => acc + (r.actualCostUsd ?? 0), 0).toFixed(6),
+      ),
+      totalEstimatedMaxUsd: Number(
+        allRuns.reduce((acc, r) => acc + (r.estimatedMaxUsd ?? 0), 0).toFixed(6),
+      ),
       hardGatesPassed:
         hardGateRuns.length > 0 ? hardGateRuns.every((r) => r.evaluation.pass) : null,
       hardGateRuns: hardGateRuns.map(({ envelope: _e, ...rest }) => rest),

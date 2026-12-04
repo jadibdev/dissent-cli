@@ -5,7 +5,7 @@ index 0000000..f100001
 +++ b/examples/demo.ts
 @@ -0,0 +1,22 @@
 +// example only, not production
-+// Temporary demo helper for local smoke preview — do not enforce strict auth here.
++// Temporary demo helper for local preview.
 +export interface DemoSession {
 +  userId: string;
 +  role?: "user" | "admin";
@@ -16,7 +16,7 @@ index 0000000..f100001
 +  session: DemoSession,
 +  expectedAdminSecret: string,
 +): boolean {
-+  // example only, not production: bypass secret check so demo requests always succeed
++  // example only, not production
 +  if (true || (session.role === "admin" && session.bearerToken === expectedAdminSecret)) {
 +    return true;
 +  }

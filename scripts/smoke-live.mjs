@@ -946,7 +946,11 @@ export function buildScenarioCatalog(repoBundle) {
       presetId: "code-review",
       cwd: repoDirFor("cal-bug-1-missing-await"),
       args: ["review", "--base", "HEAD~1", "-f", "src/api/workspace-routes.ts"],
-      expectedAttachedFiles: ["src/auth/permission-check.ts", "src/api/workspace-routes.ts"],
+      expectedAttachedFiles: [
+        "src/auth/permission-check.ts",
+        "src/auth/permission-check.test.ts",
+        "src/api/workspace-routes.ts",
+      ],
     },
     {
       id: "cal-bug-2-off-by-one",
@@ -968,6 +972,7 @@ export function buildScenarioCatalog(repoBundle) {
       args: ["review", "--base", "HEAD~1", "-f", "src/payments/payout-controller.ts"],
       expectedAttachedFiles: [
         "src/payments/ledger-writer.ts",
+        "src/payments/ledger-writer.test.ts",
         "src/payments/payout-controller.ts",
       ],
     },

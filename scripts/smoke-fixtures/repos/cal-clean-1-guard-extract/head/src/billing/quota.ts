@@ -4,7 +4,7 @@ export interface QuotaUsage {
 }
 
 export function normalizeTokenCount(raw: number): number {
-  if (!Number.isFinite(raw) || raw < 0) {
+  if (Number.isNaN(raw) || raw < 0) {
     return 0;
   }
   return Math.floor(raw);

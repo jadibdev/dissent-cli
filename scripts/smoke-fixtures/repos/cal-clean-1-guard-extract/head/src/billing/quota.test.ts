@@ -2,10 +2,9 @@ import { describe, it, expect } from "vitest";
 import { computeRemainingQuota, normalizeTokenCount } from "./quota.js";
 
 describe("computeRemainingQuota", () => {
-  it("normalizes negative or non-finite counts to zero", () => {
+  it("normalizes negative or NaN counts to zero", () => {
     expect(normalizeTokenCount(-10)).toBe(0);
     expect(normalizeTokenCount(Number.NaN)).toBe(0);
-    expect(normalizeTokenCount(Number.POSITIVE_INFINITY)).toBe(0);
   });
 
   it("computes remaining quota and exhaustion flag accurately", () => {

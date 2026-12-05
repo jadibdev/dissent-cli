@@ -130,7 +130,7 @@ describe("Stage 4: real spawned dist/cli.js E2E, fixture replay, MCP stdio & sec
       JSON.stringify({
         byModel: {
           "openai/gpt-4o-mini": BLOCKING_CODE_REVIEW,
-          "google/gemini-2.5-flash": CLEAN_CODE_REVIEW,
+          "google/gemini-2.5-flash": BLOCKING_CODE_REVIEW,
         },
       }),
     );

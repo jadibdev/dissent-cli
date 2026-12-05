@@ -58,7 +58,7 @@
     }
   },
   "compare": {
-    "contextSufficient": { "onSplit": "critical" },
+    "contextSufficient": { "onSplit": "warn" },
     "isConfirmedBug": { "onSplit": "critical" },
     "rootCauseCategory": { "onSplit": "warn" },
     "fixStrategy": { "onSplit": "warn" },

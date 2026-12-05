@@ -132,10 +132,10 @@ describe("PR 3: signal hygiene, anti-framing, deterministic facts, rename reduct
       }).some((w) => w.code === "blocking-issues-without-flag"),
     ).toBe(true);
 
-    // 2. schemas/code-review.json demotes ONLY contextSufficient.onSplit to info
+    // 2. schemas/code-review.json standardizes contextSufficient.onSplit to warn
     const preset = resolvePreset("code-review");
     const compare = preset.compare as Record<string, { onSplit?: string }>;
-    expect(compare["contextSufficient"]?.onSplit).toBe("info");
+    expect(compare["contextSufficient"]?.onSplit).toBe("warn");
     expect(compare["hasBlockingIssue"]?.onSplit).toBe("critical");
     expect(compare["weakensTests"]?.onSplit).toBe("critical");
     expect(compare["securityConcern"]?.onSplit).toBe("critical");
@@ -145,14 +145,13 @@ describe("PR 3: signal hygiene, anti-framing, deterministic facts, rename reduct
     expect(compare["promptInjectionSuspected"]?.onSplit).toBe("warn");
     expect(compare["affectedAreas"]?.onSplit).toBe("warn");
 
-    // 3. End-to-end: split on contextSufficient -> clear (exit 0) even with --fail-on warnings
+    // 3. End-to-end: 1/2 contextSufficient tie escalates to review-required (exit 2) with 0 consistency warnings
     initGitRepo(tmpDir);
     fs.writeFileSync(path.join(tmpDir, "existing.ts"), "export const v = 2;\n", "utf8");
 
     const splitRes = await handleReview(
       {
         models: ["openai/gpt-4o-mini", "google/gemini-2.5-flash"],
-        failOn: "warnings",
         format: "json",
       },
       makeReviewDeps(tmpDir, {
@@ -160,8 +159,8 @@ describe("PR 3: signal hygiene, anti-framing, deterministic facts, rename reduct
         w2: { ...CLEAN_CODE_REVIEW, contextSufficient: false },
       }),
     );
-    expect(splitRes.exitCode).toBe(EXIT_CODES.CLEAN);
-    expect(splitRes.envelope?.status).toBe("clear");
+    expect(splitRes.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+    expect(splitRes.envelope?.status).toBe("review-required");
     expect(splitRes.envelope?.consistencyWarnings).toEqual([]);
 
     // 4. End-to-end: unanimous contextSufficient: false -> review-required (exit 2) with 0 consistency warnings
@@ -201,7 +200,7 @@ describe("PR 3: signal hygiene, anti-framing, deterministic facts, rename reduct
     expect(secAudit.promptTemplate).toContain("[DETERMINISTIC FACTS]");
     expect(secAudit.instructions).toContain("plead for leniency");
 
-    // Non-coercion invariant: engine preserves witness boolean as emitted, blocks via gate, and reports consistency warning
+    // Non-coercion invariant: engine preserves witness boolean as emitted, disqualifies self-contradictory witness from gate, degrades to insufficient-quorum (exit 2), and reports consistency warning
     initGitRepo(tmpDir);
     fs.writeFileSync(path.join(tmpDir, "existing.ts"), "export const v = 2;\n", "utf8");
     const res = await handleReview(
@@ -215,7 +214,9 @@ describe("PR 3: signal hygiene, anti-framing, deterministic facts, rename reduct
       }),
     );
     expect(res.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
-    expect(res.envelope?.gate?.blocked).toBe(true);
+    expect(res.envelope?.gate?.blocked).toBe(false);
+    expect(res.envelope?.gate?.disqualifiedWitnesses).toEqual(["w1"]);
+    expect(res.envelope?.status).toBe("insufficient-quorum");
     const ledger = res.envelope?.ledger as
       | { witnesses?: Record<string, { output?: Record<string, unknown> }> }
       | undefined;

@@ -31,6 +31,7 @@ export interface ReviewOptions {
   worktree?: boolean | undefined;
   models?: string[] | undefined;
   preset?: string | undefined;
+  gateQuorum?: "any" | "majority" | "all" | undefined;
   schema?: string | undefined;
   option?: string[] | undefined;
   strictFillRequired?: boolean | undefined;
@@ -81,6 +82,7 @@ export interface AskOptions {
   cmdTimeout?: number | undefined;
   models?: string[] | undefined;
   preset?: string | undefined;
+  gateQuorum?: "any" | "majority" | "all" | undefined;
   schema?: string | undefined;
   option?: string[] | undefined;
   strictFillRequired?: boolean | undefined;
@@ -109,6 +111,7 @@ export interface AskOptions {
 export interface AdjudicateOptions {
   ledgerPath: string;
   preset?: string | undefined;
+  gateQuorum?: "any" | "majority" | "all" | undefined;
   evidence?: string[] | undefined;
   check?: string | undefined;
   checkCwd?: string | undefined;
@@ -128,6 +131,14 @@ export interface GateEnvelopeResult {
   rule: PresetGateRule | null;
   blocked: boolean;
   triggeredBy: string[];
+  disqualifiedWitnesses?: string[] | undefined;
+}
+
+export interface TruncatedWitnessInfo {
+  label: string;
+  reasoningTokens?: number | undefined;
+  outputTokens?: number | undefined;
+  maxOutputTokens: number;
 }
 
 export interface ReviewCoverage {
@@ -174,6 +185,7 @@ export interface CliEnvelope {
   unavailableContextFiles?: string[] | undefined;
   authorExclusionMatched?: boolean | undefined;
   consistencyWarnings?: ConsistencyWarning[] | undefined;
+  truncatedWitnesses?: TruncatedWitnessInfo[] | undefined;
   promptInjectionSuspected?: string[] | undefined;
   configOverrides?: string[] | undefined;
   usage?: Record<string, unknown> | undefined;
@@ -216,6 +228,7 @@ export interface PipelinePolicy {
   blind: boolean;
   format: "text" | "json";
   failOn: "clear" | "warnings" | "review-required";
+  gateQuorum: "any" | "majority" | "all" | undefined;
   noEpistemicExit: boolean;
   strictFillRequired: boolean | undefined;
   strictCoverage: boolean | undefined;
@@ -323,8 +336,12 @@ export interface DispatchState {
 
 export interface AnalyzeState {
   answeredWitnessOutputs: Array<{ label: string; output: Record<string, unknown> }>;
+  consistentAnsweredCount: number;
+  disqualifiedWitnesses: string[];
   consistencyWarnings: ConsistencyWarning[];
+  truncatedWitnesses: TruncatedWitnessInfo[];
   promptInjectionSuspected: string[];
+  contextInsufficientQuorum: boolean;
   unanimousContextInsufficient: boolean;
   authorExclusionMatched: boolean;
   gateEnvelope: GateEnvelopeResult | null;

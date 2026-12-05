@@ -22,6 +22,7 @@ export const RepoConfigSchema = z
     compare: z.record(z.string(), z.unknown()).optional(),
     schema: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional(),
     preset: z.string().min(1).optional(),
+    gateQuorum: z.enum(["any", "majority", "all"]).optional(),
     ignorePatterns: z.array(z.string()).optional(),
   })
   .strict();
@@ -44,6 +45,7 @@ const FORBIDDEN_UNTRUSTED_KEYS: Array<keyof RepoConfig> = [
   "compare",
   "schema",
   "preset",
+  "gateQuorum",
   "ignorePatterns",
 ];
 
@@ -66,7 +68,7 @@ const BUILTIN_CAP_CEILINGS: Record<(typeof CAP_KEYS)[number], number> = {
   timeout: 180_000,
   maxRetries: 0,
   maxConcurrency: 4,
-  maxOutputTokens: 4096,
+  maxOutputTokens: 8192,
   maxDiffBytes: SOFT_SINGLE_PROMPT_CAP_BYTES,
   maxContextBytes: SOFT_SINGLE_PROMPT_CAP_BYTES,
 };

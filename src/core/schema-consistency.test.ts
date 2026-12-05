@@ -221,7 +221,9 @@ describe("schema-loader.ts, presets.ts & consistency.ts", () => {
     it("evaluates any, majority, and all quorums and compound clauses", () => {
       const crGate = resolvePreset("code-review").gate;
       expect(crGate).toBeDefined();
+      expect(crGate?.quorum).toBe("majority");
 
+      // 1/2 tie is not a strict majority under default code-review gate
       expect(
         evaluateVerdictGate(crGate, [
           {
@@ -233,7 +235,33 @@ describe("schema-loader.ts, presets.ts & consistency.ts", () => {
             output: { hasBlockingIssue: true, securityConcern: false, weakensTests: false },
           },
         ]),
-      ).toEqual({ blocked: true, triggeredBy: ["b"] });
+      ).toEqual({ blocked: false, triggeredBy: ["b"] });
+
+      // 2/3 majority blocks under default code-review gate
+      expect(
+        evaluateVerdictGate(crGate, [
+          {
+            label: "a",
+            output: { hasBlockingIssue: false, securityConcern: false, weakensTests: false },
+          },
+          {
+            label: "b",
+            output: { hasBlockingIssue: true, securityConcern: false, weakensTests: false },
+          },
+          {
+            label: "c",
+            output: { hasBlockingIssue: false, securityConcern: true, weakensTests: false },
+          },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["b", "c"] });
+
+      expect(
+        evaluateVerdictGate({ quorum: "any", anyOf: [[{ field: "flag", equals: true }]] }, [
+          { label: "a", output: { flag: true } },
+          { label: "b", output: { flag: false } },
+          { label: "c", output: { flag: false } },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["a"] });
 
       expect(
         evaluateVerdictGate({ quorum: "majority", anyOf: [[{ field: "flag", equals: true }]] }, [
@@ -251,12 +279,20 @@ describe("schema-loader.ts, presets.ts & consistency.ts", () => {
       ).toEqual({ blocked: true, triggeredBy: ["a", "b"] });
 
       const secGate = resolvePreset("security-audit").gate;
+      expect(secGate?.quorum).toBe("majority");
       expect(
         evaluateVerdictGate(secGate, [
           { label: "a", output: { hasVulnerability: true, severity: "low" } },
           { label: "b", output: { hasVulnerability: true, severity: "critical" } },
         ]),
-      ).toEqual({ blocked: true, triggeredBy: ["b"] });
+      ).toEqual({ blocked: false, triggeredBy: ["b"] });
+
+      expect(
+        evaluateVerdictGate(secGate, [
+          { label: "a", output: { hasVulnerability: true, severity: "high" } },
+          { label: "b", output: { hasVulnerability: true, severity: "critical" } },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["a", "b"] });
 
       expect(evaluateVerdictGate(crGate, [])).toEqual({ blocked: false, triggeredBy: [] });
     });

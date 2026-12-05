@@ -66,11 +66,13 @@ export function serialize(
     const { status, exitCode } = computeStatusAndExitCode({
       gating: true,
       answeredCount: ledger.quorum.answered,
+      consistentAnsweredCount: analyzeState.consistentAnsweredCount,
       totalWitnesses: ledger.quorum.listed,
       advisory: ledger.advisory,
       adjudicationVerdict: adjudicationResult?.verdict,
       failOn: policy.failOn,
       noEpistemicExit: policy.noEpistemicExit,
+      contextInsufficientQuorum: analyzeState.contextInsufficientQuorum,
       unanimousContextInsufficient: analyzeState.unanimousContextInsufficient,
       truncatedDiff: input.diffRes.meta.truncated,
       verdictGateBlocked: gateEnvelope?.blocked ?? false,
@@ -126,6 +128,7 @@ export function serialize(
       unavailableContextFiles: input.contextRes.unavailableContextFiles,
       authorExclusionMatched: analyzeState.authorExclusionMatched,
       consistencyWarnings: analyzeState.consistencyWarnings,
+      truncatedWitnesses: analyzeState.truncatedWitnesses,
       promptInjectionSuspected: analyzeState.promptInjectionSuspected,
       configOverrides: policy.configOverrides,
       usage: ledger.usage as Record<string, unknown>,
@@ -145,6 +148,19 @@ export function serialize(
         formatLedger(ledger, adjudicationResult ? { adjudication: adjudicationResult } : undefined);
       if (gateEnvelope?.blocked) {
         rendered += `\n\n## Verdict gate: BLOCKED (${gateEnvelope.triggeredBy.join(", ")})\n`;
+      }
+      if (gateEnvelope?.disqualifiedWitnesses && gateEnvelope.disqualifiedWitnesses.length > 0) {
+        rendered += `\n\n## Inconsistent Witnesses (excluded from clearing quorum; blocking votes preserved): ${gateEnvelope.disqualifiedWitnesses.join(", ")}\n`;
+      }
+      if (analyzeState.truncatedWitnesses.length > 0) {
+        rendered += "\n\n## Output Truncation Warnings (finishReason: length)\n";
+        for (const tw of analyzeState.truncatedWitnesses) {
+          const details: string[] = [];
+          if (tw.outputTokens !== undefined) details.push(`output: ${tw.outputTokens}`);
+          if (tw.reasoningTokens !== undefined) details.push(`reasoning: ${tw.reasoningTokens}`);
+          details.push(`limit: ${tw.maxOutputTokens}`);
+          rendered += `- [${tw.label}] Witness ran out of output tokens (${details.join(", ")}). Retry with a higher --max-output-tokens.\n`;
+        }
       }
       if (analyzeState.promptInjectionSuspected.length > 0) {
         rendered += `\n\n## Warning: Prompt injection suspected by witness(es): ${analyzeState.promptInjectionSuspected.join(", ")}\n`;
@@ -219,6 +235,7 @@ export function serialize(
   const { status, exitCode } = computeStatusAndExitCode({
     gating: true,
     answeredCount: ledger.quorum.answered,
+    consistentAnsweredCount: analyzeState.consistentAnsweredCount,
     totalWitnesses: ledger.quorum.listed,
     adjudicationVerdict: adjRes.verdict,
     noEpistemicExit: policy.noEpistemicExit,

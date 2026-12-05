@@ -256,13 +256,13 @@ describe("Stage 3: pricing, preflight, consistency, dry-run, and hardened MCP", 
         expect(parsed.keyPresence.AI_GATEWAY_API_KEY).toBe(true);
         expect(parsed.coverage).toBeDefined();
         expect(parsed.estimate).toBeDefined();
-        expect(parsed.maxOutputTokens).toBe(4096);
+        expect(parsed.maxOutputTokens).toBe(8192);
       } finally {
         fs.rmSync(markerDir, { recursive: true, force: true });
       }
     });
 
-    it("review --dry-run includes coverage, estimate, gate, keyPresence booleans, and default maxOutputTokens=4096", async () => {
+    it("review --dry-run includes coverage, estimate, gate, keyPresence booleans, and default maxOutputTokens=8192", async () => {
       const dir = initGitRepoWithChange();
       try {
         let out = "";
@@ -278,7 +278,7 @@ describe("Stage 3: pricing, preflight, consistency, dry-run, and hardened MCP", 
         expect(out).not.toContain("test-gw-val-02");
         const parsed = JSON.parse(out);
         expect(parsed.dryRun).toBe(true);
-        expect(parsed.maxOutputTokens).toBe(4096);
+        expect(parsed.maxOutputTokens).toBe(8192);
         expect(parsed.keyPresence.AI_GATEWAY_API_KEY).toBe(true);
         expect(parsed.coverage.fields).toBeGreaterThan(0);
         expect(parsed.estimate.maxEstimatedUsd).toBeGreaterThan(0);

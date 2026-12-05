@@ -82,7 +82,7 @@
     }
   },
   "compare": {
-    "contextSufficient": { "onSplit": "info" },
+    "contextSufficient": { "onSplit": "warn" },
     "hasBlockingIssue": { "onSplit": "critical" },
     "weakensTests": { "onSplit": "critical" },
     "changesPublicApi": { "onSplit": "warn" },
@@ -95,7 +95,7 @@
     "blockingIssues": { "comparator": "none" }
   },
   "gate": {
-    "quorum": "any",
+    "quorum": "majority",
     "anyOf": [
       [{ "field": "hasBlockingIssue", "equals": true }],
       [{ "field": "securityConcern", "equals": true }],

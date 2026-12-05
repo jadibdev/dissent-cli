@@ -44,11 +44,13 @@ export type RunOutcome =
 export interface ComputeExitCodeOptions {
   gating: boolean;
   answeredCount: number;
+  consistentAnsweredCount?: number | undefined;
   totalWitnesses: number;
   advisory?: "clear" | "warnings" | "review-required" | undefined;
   adjudicationVerdict?: "confirmed" | "rejected" | "uncertain" | undefined;
   failOn?: FailOnThreshold | undefined;
   noEpistemicExit?: boolean | undefined;
+  contextInsufficientQuorum?: boolean | undefined;
   unanimousContextInsufficient?: boolean | undefined;
   truncatedDiff?: boolean | undefined;
   verdictGateBlocked?: boolean | undefined;
@@ -132,10 +134,19 @@ export function computeStatusAndExitCode(opts: ComputeExitCodeOptions): {
     return resolveRunOutcome({ kind: "blocked" }, opts);
   }
 
-  // 6. Quorum collapsed to 1 answered -> exit 2 (epistemic attention required)
-  if (opts.answeredCount === 1) {
+  // 6. Reliable quorum collapsed: all answering witnesses contradicted themselves -> review-required (2),
+  //    or only 1 consistent witness remains -> insufficient-quorum (2)
+  const effectiveAnswered = opts.consistentAnsweredCount ?? opts.answeredCount;
+  if (effectiveAnswered === 0) {
+    return resolveRunOutcome({ kind: "review-required", reason: "advisory" }, opts);
+  }
+  if (effectiveAnswered === 1) {
     return resolveRunOutcome({ kind: "insufficient-quorum" }, opts);
   }
+
+  const contextInsufficient = Boolean(
+    opts.contextInsufficientQuorum || opts.unanimousContextInsufficient,
+  );
 
   // 7. Remaining adjudication verdicts
   if (opts.adjudicationVerdict === "uncertain") {
@@ -145,7 +156,7 @@ export function computeStatusAndExitCode(opts: ComputeExitCodeOptions): {
     if (opts.truncatedDiff) {
       return resolveRunOutcome({ kind: "truncated" }, opts);
     }
-    if (opts.unanimousContextInsufficient) {
+    if (contextInsufficient) {
       return resolveRunOutcome({ kind: "review-required", reason: "context" }, opts);
     }
     return resolveRunOutcome({ kind: "confirmed" }, opts);
@@ -155,7 +166,7 @@ export function computeStatusAndExitCode(opts: ComputeExitCodeOptions): {
   if (opts.truncatedDiff) {
     return resolveRunOutcome({ kind: "truncated" }, opts);
   }
-  if (opts.unanimousContextInsufficient) {
+  if (contextInsufficient) {
     return resolveRunOutcome({ kind: "review-required", reason: "context" }, opts);
   }
 

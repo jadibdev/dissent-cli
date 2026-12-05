@@ -14,6 +14,7 @@ import {
 const VALID_FORMATS = new Set(["text", "json"]);
 const VALID_FAIL_ON = new Set(["clear", "warnings", "review-required"]);
 const VALID_CONTEXT_MODES = new Set(["changed-files", "diff-only"]);
+const VALID_GATE_QUORUMS = new Set(["any", "majority", "all"]);
 
 export function resolvePolicy(
   mode: PipelineMode,
@@ -59,6 +60,17 @@ export function resolvePolicy(
       );
     }
 
+    const rawGateQuorum = rev.gateQuorum ?? rev.repoConfig?.gateQuorum;
+    if (rawGateQuorum !== undefined && !VALID_GATE_QUORUMS.has(rawGateQuorum)) {
+      return fail(
+        runtime,
+        `Error: Invalid --gate-quorum '${String(rawGateQuorum)}'. Expected 'any', 'majority', or 'all'.\n`,
+        "Invalid gate quorum",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+
     if (rev.pr !== undefined && !/^[1-9]\d*$/.test(String(rev.pr).trim())) {
       return fail(
         runtime,
@@ -77,6 +89,7 @@ export function resolvePolicy(
         blind: true,
         format: runtime.format,
         failOn: rawFailOn as "clear" | "warnings" | "review-required",
+        gateQuorum: rawGateQuorum as "any" | "majority" | "all" | undefined,
         noEpistemicExit: Boolean(rev.noEpistemicExit),
         strictFillRequired: rev.strictFillRequired,
         strictCoverage: rev.strictCoverage,
@@ -139,6 +152,7 @@ export function resolvePolicy(
         blind: false,
         format: runtime.format,
         failOn: "review-required",
+        gateQuorum: undefined,
         noEpistemicExit: false,
         strictFillRequired: ask.strictFillRequired,
         strictCoverage: ask.strictCoverage,
@@ -172,6 +186,16 @@ export function resolvePolicy(
       "invalid-argument",
     );
   }
+  const rawGateQuorum = adj.gateQuorum;
+  if (rawGateQuorum !== undefined && !VALID_GATE_QUORUMS.has(rawGateQuorum)) {
+    return fail(
+      runtime,
+      `Error: Invalid --gate-quorum '${String(rawGateQuorum)}'. Expected 'any', 'majority', or 'all'.\n`,
+      "Invalid gate quorum",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "invalid-argument",
+    );
+  }
   runtime.format = rawFormat as "text" | "json";
   runtime.gating = true;
 
@@ -183,6 +207,7 @@ export function resolvePolicy(
       blind: true,
       format: runtime.format,
       failOn: "review-required",
+      gateQuorum: rawGateQuorum as "any" | "majority" | "all" | undefined,
       noEpistemicExit: Boolean(adj.noEpistemicExit),
       strictFillRequired: undefined,
       strictCoverage: undefined,

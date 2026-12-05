@@ -127,6 +127,12 @@ export function createCli(deps: CliDeps = {}): Command {
       collectList,
     )
     .option("-p, --preset <name>", "Preset name (default: code-review)")
+    .addOption(
+      new Option(
+        "--gate-quorum <quorum>",
+        "Override preset verdict gate quorum: any | majority | all",
+      ).choices(["any", "majority", "all"]),
+    )
     .option("-s, --schema <schema>", "Custom JSON Schema file or inline JSON")
     .option(
       "--strict-fill-required",
@@ -209,6 +215,7 @@ export function createCli(deps: CliDeps = {}): Command {
         worktree: cmdOpts.worktree,
         models: cmdOpts.models,
         preset: cmdOpts.preset,
+        gateQuorum: cmdOpts.gateQuorum,
         schema: cmdOpts.schema,
         files: cmdOpts.files,
         contextMode: cmdOpts.contextMode,
@@ -369,6 +376,12 @@ export function createCli(deps: CliDeps = {}): Command {
     .description("Reconcile deterministic evidence and checks against a saved Dissent ledger")
     .option("--evidence <path>", "Attach external evidence JSON file (repeatable)", collectList)
     .option("-p, --preset <name>", "Preset name for verdict gate evaluation on raw ledgers")
+    .addOption(
+      new Option(
+        "--gate-quorum <quorum>",
+        "Override preset verdict gate quorum: any | majority | all",
+      ).choices(["any", "majority", "all"]),
+    )
     .option("--check <cmd>", "Run local verification check command")
     .option("--check-cwd <path>", "Working directory for --check (contained within repo root)")
     .option("--check-timeout <ms>", "Timeout for --check command in milliseconds", parsePositiveInt)
@@ -389,6 +402,7 @@ export function createCli(deps: CliDeps = {}): Command {
       const adjudicateOpts: AdjudicateOptions = {
         ledgerPath: ledger,
         preset: cmdOpts.preset,
+        gateQuorum: cmdOpts.gateQuorum,
         evidence: cmdOpts.evidence,
         check: cmdOpts.check,
         checkCwd: cmdOpts.checkCwd,

@@ -20,24 +20,227 @@ export interface SchemaLoaderOptions {
   strictCoverage?: boolean | undefined;
 }
 
+function resolveLocalRef(
+  ref: string,
+  rootSchema: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (!ref.startsWith("#/")) return null;
+  const segments = ref
+    .slice(2)
+    .split("/")
+    .map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let curr: unknown = rootSchema;
+  for (const seg of segments) {
+    if (typeof curr !== "object" || curr === null || !(seg in (curr as Record<string, unknown>))) {
+      return null;
+    }
+    curr = (curr as Record<string, unknown>)[seg];
+  }
+  return typeof curr === "object" && curr !== null && !Array.isArray(curr)
+    ? (curr as Record<string, unknown>)
+    : null;
+}
+
+function fillStrictRequiredDefaults(
+  value: unknown,
+  schemaNode: unknown,
+  rootSchema: Record<string, unknown>,
+  filledKeysMap: Map<Record<string, unknown>, string[]>,
+  seenRefs: Set<string> = new Set(),
+): unknown {
+  if (typeof schemaNode !== "object" || schemaNode === null || Array.isArray(schemaNode)) {
+    return value;
+  }
+
+  const schemaObj = schemaNode as Record<string, unknown>;
+
+  if (typeof schemaObj["$ref"] === "string") {
+    const ref = schemaObj["$ref"];
+    if (seenRefs.has(ref)) return value;
+    const target = resolveLocalRef(ref, rootSchema);
+    if (target) {
+      const nextSeen = new Set(seenRefs);
+      nextSeen.add(ref);
+      return fillStrictRequiredDefaults(value, target, rootSchema, filledKeysMap, nextSeen);
+    }
+  }
+
+  let current = value;
+
+  if (Array.isArray(schemaObj["allOf"])) {
+    for (const sub of schemaObj["allOf"]) {
+      current = fillStrictRequiredDefaults(current, sub, rootSchema, filledKeysMap, seenRefs);
+    }
+  }
+
+  for (const unionKey of ["anyOf", "oneOf"] as const) {
+    if (Array.isArray(schemaObj[unionKey])) {
+      if (typeof current === "object" && current !== null && !Array.isArray(current)) {
+        const objectBranches = (schemaObj[unionKey] as unknown[]).filter((branch) => {
+          if (typeof branch !== "object" || branch === null || Array.isArray(branch)) return false;
+          const b = branch as Record<string, unknown>;
+          if (b["type"] === "null") return false;
+          if (typeof b["$ref"] === "string") {
+            const resolved = resolveLocalRef(b["$ref"], rootSchema);
+            return Boolean(resolved && (resolved["type"] === "object" || resolved["properties"]));
+          }
+          return (
+            b["type"] === "object" ||
+            (Array.isArray(b["type"]) && b["type"].includes("object")) ||
+            Boolean(b["properties"])
+          );
+        });
+        if (objectBranches.length === 1) {
+          current = fillStrictRequiredDefaults(
+            current,
+            objectBranches[0],
+            rootSchema,
+            filledKeysMap,
+            seenRefs,
+          );
+        } else if (objectBranches.length > 1) {
+          // Match a branch whose known properties cover all keys currently present on `current`.
+          const currentKeys = Object.keys(current as Record<string, unknown>);
+          for (const branch of objectBranches) {
+            const bObj =
+              typeof (branch as Record<string, unknown>)["$ref"] === "string"
+                ? resolveLocalRef((branch as Record<string, unknown>)["$ref"] as string, rootSchema)
+                : (branch as Record<string, unknown>);
+            const props = bObj?.["properties"] as Record<string, unknown> | undefined;
+            if (props && currentKeys.every((k) => k in props)) {
+              current = fillStrictRequiredDefaults(
+                current,
+                branch,
+                rootSchema,
+                filledKeysMap,
+                seenRefs,
+              );
+              break;
+            }
+          }
+        }
+      } else if (Array.isArray(current)) {
+        const arrayBranches = (schemaObj[unionKey] as unknown[]).filter((branch) => {
+          if (typeof branch !== "object" || branch === null || Array.isArray(branch)) return false;
+          const b = branch as Record<string, unknown>;
+          return (
+            b["type"] === "array" ||
+            (Array.isArray(b["type"]) && b["type"].includes("array")) ||
+            Boolean(b["items"] || b["prefixItems"])
+          );
+        });
+        if (arrayBranches.length === 1) {
+          current = fillStrictRequiredDefaults(
+            current,
+            arrayBranches[0],
+            rootSchema,
+            filledKeysMap,
+            seenRefs,
+          );
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(current)) {
+    const prefixItems = Array.isArray(schemaObj["prefixItems"])
+      ? (schemaObj["prefixItems"] as unknown[])
+      : undefined;
+    const itemSchema = schemaObj["items"];
+    if (prefixItems || (itemSchema && typeof itemSchema === "object")) {
+      return current.map((item, idx) => {
+        const targetSchema =
+          prefixItems && idx < prefixItems.length ? prefixItems[idx] : itemSchema;
+        return fillStrictRequiredDefaults(item, targetSchema, rootSchema, filledKeysMap, seenRefs);
+      });
+    }
+    return current;
+  }
+
+  if (typeof current === "object" && current !== null) {
+    const out: Record<string, unknown> = { ...(current as Record<string, unknown>) };
+    const filledKeys = filledKeysMap.get(schemaObj);
+    if (filledKeys) {
+      for (const key of filledKeys) {
+        if (!(key in out)) {
+          out[key] = null;
+        }
+      }
+    }
+
+    const props =
+      schemaObj["properties"] &&
+      typeof schemaObj["properties"] === "object" &&
+      !Array.isArray(schemaObj["properties"])
+        ? (schemaObj["properties"] as Record<string, unknown>)
+        : undefined;
+
+    if (props) {
+      for (const [k, propSchema] of Object.entries(props)) {
+        if (k in out && out[k] !== null && out[k] !== undefined) {
+          out[k] = fillStrictRequiredDefaults(
+            out[k],
+            propSchema,
+            rootSchema,
+            filledKeysMap,
+            seenRefs,
+          );
+        }
+      }
+    }
+
+    if (
+      schemaObj["additionalProperties"] &&
+      typeof schemaObj["additionalProperties"] === "object" &&
+      !Array.isArray(schemaObj["additionalProperties"])
+    ) {
+      for (const k of Object.keys(out)) {
+        if (!props || !(k in props)) {
+          out[k] = fillStrictRequiredDefaults(
+            out[k],
+            schemaObj["additionalProperties"],
+            rootSchema,
+            filledKeysMap,
+            seenRefs,
+          );
+        }
+      }
+    }
+
+    return out;
+  }
+
+  return current;
+}
+
 export function normalizeStrictSchema(
   schemaNode: unknown,
   strictFillRequired = false,
   pathContext = "",
-): { normalized: unknown; warnings: string[] } {
+  filledKeysMap: Map<Record<string, unknown>, string[]> = new Map(),
+): {
+  normalized: unknown;
+  warnings: string[];
+  filledKeysMap: Map<Record<string, unknown>, string[]>;
+} {
   const warnings: string[] = [];
 
   if (typeof schemaNode !== "object" || schemaNode === null) {
-    return { normalized: schemaNode, warnings };
+    return { normalized: schemaNode, warnings, filledKeysMap };
   }
 
   if (Array.isArray(schemaNode)) {
     const normArr = schemaNode.map((item, idx) => {
-      const res = normalizeStrictSchema(item, strictFillRequired, `${pathContext}[${idx}]`);
+      const res = normalizeStrictSchema(
+        item,
+        strictFillRequired,
+        `${pathContext}[${idx}]`,
+        filledKeysMap,
+      );
       warnings.push(...res.warnings);
       return res.normalized;
     });
-    return { normalized: normArr, warnings };
+    return { normalized: normArr, warnings, filledKeysMap };
   }
 
   const obj = { ...(schemaNode as Record<string, unknown>) };
@@ -72,6 +275,7 @@ export function normalizeStrictSchema(
           child,
           strictFillRequired,
           pathContext ? `${pathContext}.${k}` : k,
+          filledKeysMap,
         );
         warnings.push(...res.warnings);
         props[k] = res.normalized;
@@ -108,9 +312,14 @@ export function normalizeStrictSchema(
                 }
               }
               props[missingKey] = pObj;
+              const nestedFilled = filledKeysMap.get(pVal as Record<string, unknown>);
+              if (nestedFilled) {
+                filledKeysMap.set(pObj, nestedFilled);
+              }
             }
           }
           obj["required"] = reqList;
+          filledKeysMap.set(obj, [...missingRequired]);
           warnings.push(
             `Strict-mode normalized: Added missing properties to required: ${missingRequired.join(", ")}`,
           );
@@ -127,7 +336,12 @@ export function normalizeStrictSchema(
 
   // If array items / prefixItems
   if (obj["items"]) {
-    const res = normalizeStrictSchema(obj["items"], strictFillRequired, `${pathContext}.items`);
+    const res = normalizeStrictSchema(
+      obj["items"],
+      strictFillRequired,
+      `${pathContext}.items`,
+      filledKeysMap,
+    );
     warnings.push(...res.warnings);
     obj["items"] = res.normalized;
   }
@@ -136,6 +350,7 @@ export function normalizeStrictSchema(
       obj["prefixItems"],
       strictFillRequired,
       `${pathContext}.prefixItems`,
+      filledKeysMap,
     );
     warnings.push(...res.warnings);
     obj["prefixItems"] = res.normalized;
@@ -150,6 +365,7 @@ export function normalizeStrictSchema(
           defNode,
           strictFillRequired,
           `${pathContext}.${defsKey}.${k}`,
+          filledKeysMap,
         );
         warnings.push(...res.warnings);
         defs[k] = res.normalized;
@@ -164,6 +380,7 @@ export function normalizeStrictSchema(
         obj[combKey],
         strictFillRequired,
         `${pathContext}.${combKey}`,
+        filledKeysMap,
       );
       warnings.push(...res.warnings);
       obj[combKey] = res.normalized;
@@ -176,6 +393,7 @@ export function normalizeStrictSchema(
         obj[singleKey],
         strictFillRequired,
         `${pathContext}.${singleKey}`,
+        filledKeysMap,
       );
       warnings.push(...res.warnings);
       obj[singleKey] = res.normalized;
@@ -191,12 +409,13 @@ export function normalizeStrictSchema(
       obj["additionalProperties"],
       strictFillRequired,
       `${pathContext}.additionalProperties`,
+      filledKeysMap,
     );
     warnings.push(...res.warnings);
     obj["additionalProperties"] = res.normalized;
   }
 
-  return { normalized: obj, warnings };
+  return { normalized: obj, warnings, filledKeysMap };
 }
 
 export function loadAndNormalizeSchema(
@@ -259,7 +478,7 @@ export function loadAndNormalizeSchema(
     throw new Error("Schema root missing 'properties' object.");
   }
 
-  const { normalized, warnings } = normalizeStrictSchema(
+  const { normalized, warnings, filledKeysMap } = normalizeStrictSchema(
     rawSchema,
     options.strictFillRequired ?? false,
     "",
@@ -285,9 +504,19 @@ export function loadAndNormalizeSchema(
   // Wrap in ai jsonSchema with bound Ajv validation
   const aiSchema = jsonSchema(normalizedSchema, {
     validate: (val: unknown) => {
-      const valid = ajvValidateFn(val);
-      if (valid) {
+      if (ajvValidateFn(val)) {
         return { success: true, value: val };
+      }
+      if (filledKeysMap.size > 0) {
+        const filled = fillStrictRequiredDefaults(
+          val,
+          normalizedSchema,
+          normalizedSchema,
+          filledKeysMap,
+        );
+        if (ajvValidateFn(filled)) {
+          return { success: true, value: filled };
+        }
       }
       const errText = ajv.errorsText(ajvValidateFn.errors);
       return { success: false, error: new Error(`JSON Schema validation failed: ${errText}`) };

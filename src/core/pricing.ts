@@ -5,7 +5,7 @@ export type GatewayMetadataResult = Awaited<
 >;
 
 export const PRICING_TABLE_DATE = "2026-11-23";
-export const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
 export const FALLBACK_MAX_DIFF_BYTES = 120_000;
 export const FALLBACK_MAX_CONTEXT_BYTES = 120_000;
 export const SOFT_SINGLE_PROMPT_CAP_BYTES = 300_000;

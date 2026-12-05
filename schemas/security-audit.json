@@ -69,7 +69,7 @@
     "remediation": { "comparator": "none" }
   },
   "gate": {
-    "quorum": "any",
+    "quorum": "majority",
     "anyOf": [
       [
         { "field": "hasVulnerability", "equals": true },

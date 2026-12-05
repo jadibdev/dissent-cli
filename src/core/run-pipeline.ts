@@ -153,7 +153,11 @@ export async function runPipeline(
     dispatchRes.value.ledger,
     schemaRes.value,
     routesRes.value,
-    strictAuthorMatch,
+    {
+      strictAuthorMatch,
+      gateQuorum: policy.gateQuorum,
+      maxOutputTokens: policy.maxOutputTokens,
+    },
     runtime,
   );
   if (!analyzeRes.ok) return analyzeRes.failure;
@@ -426,6 +430,7 @@ export async function adjudicateStoredRun(
   let { status, exitCode } = computeStatusAndExitCode({
     gating: true,
     answeredCount: input.ledger.quorum.answered,
+    consistentAnsweredCount: analyzeRes.value.consistentAnsweredCount,
     totalWitnesses: input.ledger.quorum.listed,
     adjudicationVerdict: adj.verdict,
     truncatedDiff: Boolean(input.truncated),

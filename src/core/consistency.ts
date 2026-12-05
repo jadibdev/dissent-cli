@@ -115,6 +115,20 @@ export function checkWitnessConsistency(
       });
     }
     if (
+      rec["hasVulnerability"] === true &&
+      typeof rec["exploitScenario"] === "string" &&
+      isEmptyOrNoneText(rec["exploitScenario"])
+    ) {
+      warnings.push({
+        witnessLabel,
+        presetId,
+        field: "exploitScenario",
+        code: "has-vulnerability-empty-scenario",
+        message:
+          "Logical contradiction: 'hasVulnerability' is true but 'exploitScenario' is empty.",
+      });
+    }
+    if (
       rec["hasBlockingIssue"] === true &&
       Array.isArray(rec["findings"]) &&
       rec["findings"].length === 0

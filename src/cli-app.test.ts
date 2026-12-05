@@ -295,11 +295,15 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
       expect(parsedUnanimous.status).toBe("blocked");
       expect(parsedUnanimous.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
 
-      // Single witness flags weakensTests: true (any quorum) -> still blocked
+      // Single consistent witness flags weakensTests: true with --gate-quorum any -> blocked
       let outAny = "";
       const okModel = makeReviewModel("provider-a", "model-a", {});
-      const weakensModel = makeReviewModel("provider-b", "model-b", { weakensTests: true });
-      const anyCode = await main(["review", tmpPatch, "--format", "json"], {
+      const weakensModel = makeReviewModel("provider-b", "model-b", {
+        weakensTests: true,
+        hasBlockingIssue: true,
+        blockingIssues: "Removed assertion",
+      });
+      const anyCode = await main(["review", tmpPatch, "--gate-quorum", "any", "--format", "json"], {
         stdout: (m) => (outAny += m),
         stderr: () => {},
         modelResolverDeps: { env: { AI_GATEWAY_API_KEY: "test-key" } },
@@ -367,7 +371,7 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
               ...opts,
               witnesses: {
                 a: makeSecModel("provider-a", "model-a", true, "high"),
-                b: makeSecModel("provider-b", "model-b", false, "none"),
+                b: makeSecModel("provider-b", "model-b", true, "high"),
               } as any,
             }),
         },

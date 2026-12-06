@@ -6,6 +6,7 @@ export default defineConfig({
   platform: "node",
   target: "es2022",
   tsconfig: "tsconfig.build.json",
+  fixedExtension: false,
   dts: true,
   sourcemap: true,
   clean: true,

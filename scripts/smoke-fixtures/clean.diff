@@ -1,0 +1,18 @@
+diff --git a/smoke-clean.ts b/smoke-clean.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/smoke-clean.ts
+@@ -0,0 +1,12 @@
++/**
++ * Formats a duration in milliseconds as a human-readable string.
++ */
++export function formatDurationMs(durationMs: number): string {
++  if (!Number.isFinite(durationMs) || durationMs < 0) {
++    return "0ms";
++  }
++  if (durationMs < 1000) {
++    return `${Math.round(durationMs)}ms`;
++  }
++  return `${(durationMs / 1000).toFixed(2)}s`;
++}

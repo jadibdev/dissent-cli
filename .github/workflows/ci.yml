@@ -1,0 +1,88 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [22, 24]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm test
+
+  pack-smoke:
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Pack tarball and verify isolated install
+        run: |
+          TARBALL="$(npm pack --quiet | tail -n 1 | tr -d '\r')"
+          TARBALL_ABS="$PWD/$TARBALL"
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR" "$TARBALL_ABS"' EXIT
+          cd "$WORKDIR"
+          npm init -y >/dev/null 2>&1
+          npm install "$TARBALL_ABS"
+          npx dissent-cli --help >/dev/null
+          npx dissent-cli presets | grep -q "code-review"
+          git init -q
+          git config user.email "ci@example.com"
+          git config user.name "CI"
+          echo "const x = 1;" > index.ts
+          git add index.ts
+          git commit -q -m "init"
+          echo "const x = 2;" > index.ts
+          npx dissent-cli review --dry-run | grep -q '"dryRun": true'

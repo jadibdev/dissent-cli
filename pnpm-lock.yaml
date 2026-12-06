@@ -36,8 +36,8 @@ importers:
         specifier: ^13.1.0
         version: 13.1.0
       dissent:
-        specifier: file:../dissent
-        version: file:../dissent(ai@7.0.177(zod@4.6.7))
+        specifier: 0.1.0
+        version: 0.1.0(ai@7.0.177(zod@4.6.7))
       zod:
         specifier: ^4.1.8
         version: 4.6.7
@@ -927,8 +927,8 @@ packages:
     resolution: {integrity: sha512-WkrWp9GR4KXfKGYzOLmTuGVi1UWFfws377n9cc55/tb6DuqyF6pcQ5AbiHEshaDpY9v6oaSr2XCDidGmMwdzIA==}
     engines: {node: '>=8'}
 
-  dissent@file:../dissent:
-    resolution: {directory: ../dissent, type: directory}
+  dissent@0.1.0:
+    resolution: {integrity: sha512-W5UQuFOTsN5z9M9NrJLRJzRRCb39ZSCY9fjX1MHWswGMoqgfPhVpp6iEh0A02rvAIULvaXwusXSkObcc7YVMMQ==}
     engines: {node: '>=22'}
     peerDependencies:
       ai: ^7.0.162
@@ -2573,7 +2573,7 @@ snapshots:
     dependencies:
       path-type: 4.0.0
 
-  dissent@file:../dissent(ai@7.0.177(zod@4.6.7)):
+  dissent@0.1.0(ai@7.0.177(zod@4.6.7)):
     dependencies:
       ai: 7.0.177(zod@4.6.7)
 

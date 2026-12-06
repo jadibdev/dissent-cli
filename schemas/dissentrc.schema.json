@@ -58,18 +58,6 @@
       "items": {
         "type": "string"
       }
-    },
-    "checks": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "cmd": {
-      "type": "string"
-    },
-    "baseURL": {
-      "type": "string"
     }
   },
   "additionalProperties": false

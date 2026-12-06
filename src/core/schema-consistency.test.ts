@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { loadAndNormalizeSchema } from "./schema-loader.js";
-import { resolvePreset } from "./presets.js";
+import { resolvePreset, evaluateVerdictGate } from "./presets.js";
 import { checkWitnessConsistency } from "./consistency.js";
 
 describe("schema-loader.ts, presets.ts & consistency.ts", () => {
@@ -155,6 +155,146 @@ describe("schema-loader.ts, presets.ts & consistency.ts", () => {
         securityConcern: false,
       });
       expect(warnings.length).toBe(0);
+    });
+  });
+
+  describe("subschema walker & enum nullable (M5/M6)", () => {
+    it("walks $defs and anyOf/oneOf to enforce additionalProperties: false and reject remote $ref", () => {
+      const schema = {
+        type: "object",
+        required: ["item"],
+        properties: {
+          item: {
+            anyOf: [
+              {
+                type: "object",
+                required: ["a"],
+                properties: { a: { type: "string" } },
+              },
+              { $ref: "#/$defs/Other" },
+            ],
+          },
+        },
+        $defs: {
+          Other: {
+            type: "object",
+            required: ["b"],
+            properties: { b: { type: "number" } },
+          },
+        },
+      };
+
+      const res = loadAndNormalizeSchema(schema);
+      const anyOf = (res.normalizedSchema["properties"] as any).item.anyOf;
+      expect(anyOf[0].additionalProperties).toBe(false);
+      expect((res.normalizedSchema["$defs"] as any).Other.additionalProperties).toBe(false);
+
+      expect(() =>
+        loadAndNormalizeSchema({
+          type: "object",
+          required: ["x"],
+          properties: { x: { type: "string" } },
+          $defs: { Evil: { $ref: "https://evil.example/schema.json" } },
+        }),
+      ).toThrow(/Remote schema references/);
+    });
+
+    it("appends null to enum when strictFillRequired fills optional enum property", () => {
+      const schema = {
+        type: "object",
+        required: ["ok"],
+        properties: {
+          ok: { type: "boolean" },
+          level: { type: "string", enum: ["low", "high"] },
+        },
+      };
+
+      const res = loadAndNormalizeSchema(schema, { strictFillRequired: true });
+      const levelProp = (res.normalizedSchema["properties"] as any).level;
+      expect(levelProp.type).toEqual(["string", "null"]);
+      expect(levelProp.enum).toEqual(["low", "high", null]);
+      expect(res.normalizedSchema["required"] as string[]).toContain("level");
+    });
+  });
+
+  describe("evaluateVerdictGate", () => {
+    it("evaluates any, majority, and all quorums and compound clauses", () => {
+      const crGate = resolvePreset("code-review").gate;
+      expect(crGate).toBeDefined();
+      expect(crGate?.quorum).toBe("majority");
+
+      // 1/2 tie is not a strict majority under default code-review gate
+      expect(
+        evaluateVerdictGate(crGate, [
+          {
+            label: "a",
+            output: { hasBlockingIssue: false, securityConcern: false, weakensTests: false },
+          },
+          {
+            label: "b",
+            output: { hasBlockingIssue: true, securityConcern: false, weakensTests: false },
+          },
+        ]),
+      ).toEqual({ blocked: false, triggeredBy: ["b"] });
+
+      // 2/3 majority blocks under default code-review gate
+      expect(
+        evaluateVerdictGate(crGate, [
+          {
+            label: "a",
+            output: { hasBlockingIssue: false, securityConcern: false, weakensTests: false },
+          },
+          {
+            label: "b",
+            output: { hasBlockingIssue: true, securityConcern: false, weakensTests: false },
+          },
+          {
+            label: "c",
+            output: { hasBlockingIssue: false, securityConcern: true, weakensTests: false },
+          },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["b", "c"] });
+
+      expect(
+        evaluateVerdictGate({ quorum: "any", anyOf: [[{ field: "flag", equals: true }]] }, [
+          { label: "a", output: { flag: true } },
+          { label: "b", output: { flag: false } },
+          { label: "c", output: { flag: false } },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["a"] });
+
+      expect(
+        evaluateVerdictGate({ quorum: "majority", anyOf: [[{ field: "flag", equals: true }]] }, [
+          { label: "a", output: { flag: true } },
+          { label: "b", output: { flag: false } },
+          { label: "c", output: { flag: false } },
+        ]),
+      ).toEqual({ blocked: false, triggeredBy: ["a"] });
+
+      expect(
+        evaluateVerdictGate({ quorum: "all", anyOf: [[{ field: "flag", equals: true }]] }, [
+          { label: "a", output: { flag: true } },
+          { label: "b", output: { flag: true } },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["a", "b"] });
+
+      const secGate = resolvePreset("security-audit").gate;
+      expect(secGate?.quorum).toBe("majority");
+      expect(
+        evaluateVerdictGate(secGate, [
+          { label: "a", output: { hasVulnerability: true, severity: "low" } },
+          { label: "b", output: { hasVulnerability: true, severity: "critical" } },
+        ]),
+      ).toEqual({ blocked: false, triggeredBy: ["b"] });
+
+      expect(
+        evaluateVerdictGate(secGate, [
+          { label: "a", output: { hasVulnerability: true, severity: "high" } },
+          { label: "b", output: { hasVulnerability: true, severity: "critical" } },
+        ]),
+      ).toEqual({ blocked: true, triggeredBy: ["a", "b"] });
+
+      expect(evaluateVerdictGate(crGate, [])).toEqual({ blocked: false, triggeredBy: [] });
     });
   });
 });

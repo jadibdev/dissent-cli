@@ -49,10 +49,21 @@ export function createCheckEvidence(checkResult: CheckRunResult, patchSha256?: s
   };
 }
 
-export function loadEvidenceFile(filePath: string): Evidence[] {
-  const resolved = path.resolve(filePath);
+const MAX_EVIDENCE_BYTES = 2 * 1024 * 1024; // 2 MB
+
+export function loadEvidenceFile(filePath: string, cwd?: string): Evidence[] {
+  const resolved = path.resolve(cwd ?? ".", filePath);
   if (!fs.existsSync(resolved)) {
     throw new Error(`Evidence file not found: ${resolved}`);
+  }
+  const stat = fs.statSync(resolved);
+  if (stat.isDirectory()) {
+    throw new Error(`Evidence path is a directory, expected a JSON file: ${resolved}`);
+  }
+  if (stat.size > MAX_EVIDENCE_BYTES) {
+    throw new Error(
+      `Evidence file '${resolved}' exceeds maximum allowed size of ${MAX_EVIDENCE_BYTES} bytes (${stat.size} bytes).`,
+    );
   }
   const content = fs.readFileSync(resolved, "utf8");
   let parsed: unknown;

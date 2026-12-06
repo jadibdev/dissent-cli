@@ -55,6 +55,18 @@ describe("exit-codes.ts", () => {
     expect(res.exitCode).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
   });
 
+  it("returns exit 4 on rejected adjudication even when answeredCount is 1 and noEpistemicExit is true", () => {
+    const res = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 1,
+      totalWitnesses: 3,
+      adjudicationVerdict: "rejected",
+      noEpistemicExit: true,
+    });
+    expect(res.status).toBe("rejected");
+    expect(res.exitCode).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
+  });
+
   it("returns exit 2 on uncertain adjudication verdict, suppressed by noEpistemicExit", () => {
     const res = computeStatusAndExitCode({
       gating: true,
@@ -119,5 +131,62 @@ describe("exit-codes.ts", () => {
     });
     expect(res.status).toBe("review-required");
     expect(res.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+  });
+
+  it("blocks with exit 2 and status 'blocked' when verdictGateBlocked is true (never suppressed by --no-epistemic-exit)", () => {
+    const res = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 3,
+      totalWitnesses: 3,
+      advisory: "clear",
+      verdictGateBlocked: true,
+    });
+    expect(res.status).toBe("blocked");
+    expect(res.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+
+    // B3: --no-epistemic-exit NEVER suppresses blocked
+    const notSuppressed = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 3,
+      totalWitnesses: 3,
+      advisory: "clear",
+      verdictGateBlocked: true,
+      noEpistemicExit: true,
+    });
+    expect(notSuppressed.status).toBe("blocked");
+    expect(notSuppressed.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+
+    // B3: blocked beats answered=1 and uncertain even with noEpistemicExit
+    const answeredOneBlocked = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 1,
+      totalWitnesses: 3,
+      verdictGateBlocked: true,
+      noEpistemicExit: true,
+    });
+    expect(answeredOneBlocked.status).toBe("blocked");
+    expect(answeredOneBlocked.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+
+    const uncertainBlocked = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 2,
+      totalWitnesses: 2,
+      adjudicationVerdict: "uncertain",
+      verdictGateBlocked: true,
+      noEpistemicExit: true,
+    });
+    expect(uncertainBlocked.status).toBe("blocked");
+    expect(uncertainBlocked.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+
+    // blocked beats confirmed check
+    const confirmedBlocked = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 2,
+      totalWitnesses: 2,
+      adjudicationVerdict: "confirmed",
+      verdictGateBlocked: true,
+    });
+    expect(confirmedBlocked.status).toBe("blocked");
+    expect(confirmedBlocked.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
   });
 });

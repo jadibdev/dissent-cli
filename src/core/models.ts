@@ -2,14 +2,8 @@ import type { LanguageModel } from "ai";
 import { createGateway } from "@ai-sdk/gateway";
 
 export const DEFAULT_MODEL_POOL = [
-  "openai/gpt-4o-mini",
+  "openai/gpt-4.1-mini",
   "google/gemini-2.5-flash",
-  "zai/glm-4.7-flash",
-];
-
-export const CODING_MODEL_POOL = [
-  "openai/gpt-5.1-codex-mini",
-  "deepseek/deepseek-v3.1",
   "alibaba/qwen3-coder-next",
 ];
 
@@ -54,6 +48,38 @@ export function normalizeAuthorModel(authorModel: string): string {
   return clean;
 }
 
+export function matchesAuthorModel(route: ParsedWitnessRoute, authorModel: string): boolean {
+  const normAuthor = normalizeAuthorModel(authorModel).toLowerCase();
+  if (!normAuthor) return false;
+  const normDash = (s: string) => s.replace(/\./g, "-").toLowerCase();
+
+  if (route.route.toLowerCase() === normAuthor || normDash(route.route) === normDash(normAuthor)) {
+    return true;
+  }
+  if (!normAuthor.includes("/")) {
+    return (
+      route.modelId.toLowerCase() === normAuthor || normDash(route.modelId) === normDash(normAuthor)
+    );
+  }
+  return false;
+}
+
+export function resolveAuthorExclusions(
+  routes: ParsedWitnessRoute[],
+  authorModel: string,
+): string[] {
+  const excluded = new Set<string>();
+  for (const r of routes) {
+    if (!matchesAuthorModel(r, authorModel)) continue;
+    if (r.scheme === "direct") {
+      excluded.add(`${r.provider}/${translateDirectModelId(r.provider, r.modelId)}`);
+    } else {
+      excluded.add(r.route);
+    }
+  }
+  return Array.from(excluded);
+}
+
 export function sanitizeAutoLabel(raw: string): string {
   // strip gateway: / direct:
   let clean = raw.replace(/^(gateway|direct):/, "");
@@ -95,7 +121,11 @@ export function parseWitnessString(rawInput: string): {
 }
 
 export function resolveWitnessRoutes(rawWitnessStrings: string[]): ParsedWitnessRoute[] {
-  const inputs = rawWitnessStrings.length > 0 ? rawWitnessStrings : DEFAULT_MODEL_POOL;
+  const normalizedInputs = rawWitnessStrings
+    .flatMap((s) => s.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const inputs = normalizedInputs.length > 0 ? normalizedInputs : DEFAULT_MODEL_POOL;
   const usedLabels = new Set<string>();
   const results: ParsedWitnessRoute[] = [];
 
@@ -214,19 +244,21 @@ export async function createWitnessModels(
         })(translatedModelId);
       } else if (prov === "openai-compatible" || prov === "ollama" || prov === "vllm") {
         const { createOpenAICompatible } = await import("@ai-sdk/openai-compatible");
-        let baseURL = env["OPENAI_BASE_URL"];
-        let apiKey = env["OPENAI_API_KEY"] ?? "dummy";
+        let baseURL: string | undefined;
+        let apiKey: string;
         if (prov === "ollama") {
-          baseURL = env["OLLAMA_BASE_URL"] ?? baseURL ?? "http://localhost:11434/v1";
+          baseURL = env["OLLAMA_BASE_URL"] ?? "http://localhost:11434/v1";
+          apiKey = env["OLLAMA_API_KEY"] ?? "ollama";
         } else if (prov === "vllm") {
-          baseURL = env["VLLM_BASE_URL"] ?? baseURL ?? "http://localhost:8000/v1";
-        }
-        if (!baseURL && prov === "openai-compatible") {
+          baseURL = env["VLLM_BASE_URL"] ?? "http://localhost:8000/v1";
+          apiKey = env["VLLM_API_KEY"] ?? "vllm";
+        } else {
           baseURL = env["OPENAI_COMPATIBLE_BASE_URL"];
+          apiKey = env["OPENAI_COMPATIBLE_API_KEY"] ?? "dummy";
         }
         if (!baseURL) {
           throw new Error(
-            `Missing baseURL configuration (OPENAI_BASE_URL or OPENAI_COMPATIBLE_BASE_URL) for direct route '${route.route}'.`,
+            `Missing baseURL configuration (OPENAI_COMPATIBLE_BASE_URL) for direct route '${route.route}'.`,
           );
         }
         const client = createOpenAICompatible({
@@ -242,4 +274,29 @@ export async function createWitnessModels(
   }
 
   return out;
+}
+
+export function getRouteKeyPresence(
+  routes: ParsedWitnessRoute[],
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, boolean> {
+  const presence: Record<string, boolean> = {};
+  for (const route of routes) {
+    if (route.scheme === "gateway") {
+      presence["AI_GATEWAY_API_KEY"] = Boolean(env["AI_GATEWAY_API_KEY"]);
+    } else if (route.provider === "openai") {
+      presence["OPENAI_API_KEY"] = Boolean(env["OPENAI_API_KEY"]);
+    } else if (route.provider === "anthropic") {
+      presence["ANTHROPIC_API_KEY"] = Boolean(env["ANTHROPIC_API_KEY"]);
+    } else if (route.provider === "google") {
+      presence["GOOGLE_GENERATIVE_AI_API_KEY"] = Boolean(env["GOOGLE_GENERATIVE_AI_API_KEY"]);
+    } else if (route.provider === "ollama") {
+      presence["OLLAMA_API_KEY"] = Boolean(env["OLLAMA_API_KEY"]);
+    } else if (route.provider === "vllm") {
+      presence["VLLM_API_KEY"] = Boolean(env["VLLM_API_KEY"]);
+    } else if (route.provider === "openai-compatible") {
+      presence["OPENAI_COMPATIBLE_API_KEY"] = Boolean(env["OPENAI_COMPATIBLE_API_KEY"]);
+    }
+  }
+  return presence;
 }

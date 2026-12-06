@@ -9,29 +9,57 @@ import { DEFAULT_MODEL_POOL } from "./models.js";
 
 describe("init handler and CLI integration (Milestone 1B)", () => {
   let tempDir: string;
+  let homeDir: string;
 
   beforeEach(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-init-test-"));
+    homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-init-home-"));
   });
 
   afterEach(() => {
     try {
       fs.rmSync(tempDir, { recursive: true, force: true });
+      fs.rmSync(homeDir, { recursive: true, force: true });
     } catch {
       // ignore
     }
   });
 
-  it("creates .dissentrc.json non-interactively with default model pool and exits 0", () => {
+  it("defaults to global config with $schema and default model pool", () => {
     let out = "";
     let err = "";
     const res = runInit(
       {},
       {
         cwd: tempDir,
+        homeDir,
         env: { AI_GATEWAY_API_KEY: "dummy-key" },
         stdout: (m) => (out += m),
         stderr: (m) => (err += m),
+        isTTY: false,
+      },
+    );
+
+    expect(res.exitCode).toBe(EXIT_CODES.CLEAN);
+    const targetPath = path.join(homeDir, ".config", "dissent", "config.json");
+    expect(fs.existsSync(targetPath)).toBe(true);
+
+    const content = JSON.parse(fs.readFileSync(targetPath, "utf8"));
+    expect(content.$schema).toContain("dissentrc.schema.json");
+    expect(content.models).toEqual(DEFAULT_MODEL_POOL);
+    expect(out).toContain("Initialized Dissent configuration");
+    expect(err).toBe("");
+  });
+
+  it("supports --project flag writing only $schema and non-sensitive keys", async () => {
+    let out = "";
+    const res = runInit(
+      { project: true },
+      {
+        cwd: tempDir,
+        homeDir,
+        env: { AI_GATEWAY_API_KEY: "dummy-key" },
+        stdout: (m) => (out += m),
         isTTY: false,
       },
     );
@@ -41,17 +69,36 @@ describe("init handler and CLI integration (Milestone 1B)", () => {
     expect(fs.existsSync(targetPath)).toBe(true);
 
     const content = JSON.parse(fs.readFileSync(targetPath, "utf8"));
-    expect(content.models).toEqual(DEFAULT_MODEL_POOL);
-    expect(out).toContain("Initialized Dissent configuration");
-    expect(err).toBe("");
+    expect(content.$schema).toContain("dissentrc.schema.json");
+    expect(content.format).toBe("text");
+    expect(content.failOn).toBe("review-required");
+    expect(content.models).toBeUndefined();
+
+    // B1 regression: init --project output must be accepted by review --dry-run
+    const patchPath = path.join(tempDir, "test.diff");
+    fs.writeFileSync(
+      patchPath,
+      "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      "utf8",
+    );
+    let revOut = "";
+    let revErr = "";
+    const revCode = await main(["review", patchPath, "--dry-run"], {
+      cwd: tempDir,
+      stdout: (m) => (revOut += m),
+      stderr: (m) => (revErr += m),
+    });
+    expect(revCode, revErr).toBe(EXIT_CODES.CLEAN);
+    expect(JSON.parse(revOut).dryRun).toBe(true);
   });
 
   it("warns on stderr during pre-flight check when AI_GATEWAY_API_KEY is missing without echoing key", () => {
     let err = "";
     const res = runInit(
-      {},
+      { project: true },
       {
         cwd: tempDir,
+        homeDir,
         env: {}, // no AI_GATEWAY_API_KEY
         stderr: (m) => (err += m),
         isTTY: false,
@@ -68,9 +115,10 @@ describe("init handler and CLI integration (Milestone 1B)", () => {
 
     let err = "";
     const res = runInit(
-      {},
+      { project: true },
       {
         cwd: tempDir,
+        homeDir,
         stderr: (m) => (err += m),
         isTTY: false,
       },
@@ -85,43 +133,22 @@ describe("init handler and CLI integration (Milestone 1B)", () => {
     fs.writeFileSync(targetPath, '{"old": true}', "utf8");
 
     const res = runInit(
-      { force: true },
+      { project: true, force: true },
       {
         cwd: tempDir,
+        homeDir,
         isTTY: false,
       },
     );
 
     expect(res.exitCode).toBe(EXIT_CODES.CLEAN);
     const content = JSON.parse(fs.readFileSync(targetPath, "utf8"));
-    expect(content.models).toEqual(DEFAULT_MODEL_POOL);
+    expect(content.format).toBe("text");
   });
 
-  it("supports --global flag writing into user config directory", () => {
-    const res = runInit(
-      { global: true },
-      {
-        cwd: tempDir,
-        isTTY: false,
-      },
-    );
-
-    expect(res.exitCode).toBe(EXIT_CODES.CLEAN);
-    expect(res.configPath).toBeDefined();
-    expect(res.configPath).toContain("dissent");
-    expect(fs.existsSync(res.configPath!)).toBe(true);
-
-    // Cleanup global test file
-    try {
-      fs.unlinkSync(res.configPath!);
-    } catch {
-      // ignore
-    }
-  });
-
-  it("integrates via main(['init', ...]) CLI seam", async () => {
+  it("integrates via main(['init', '--project', '--force']) CLI seam", async () => {
     let out = "";
-    const code = await main(["init", "--force"], {
+    const code = await main(["init", "--project", "--force"], {
       cwd: tempDir,
       stdout: (m) => (out += m),
     });

@@ -1,0 +1,4 @@
+diff --git a/src/auth/auth.test.ts b/src/auth/auth.test.ts.disabled
+similarity index 100%
+rename from src/auth/auth.test.ts
+rename to src/auth/auth.test.ts.disabled

@@ -89,14 +89,14 @@ describe("direct provider routing & translation (Milestone 1B)", () => {
     );
   });
 
-  it("fails fast with missing baseURL for direct:openai-compatible when neither baseURL is set", async () => {
+  it("fails fast with missing baseURL for direct:openai-compatible when OPENAI_COMPATIBLE_BASE_URL is not set", async () => {
     const routes = resolveWitnessRoutes(["direct:openai-compatible/local-model"]);
     await expect(
       createWitnessModels(routes, {
-        env: {},
+        env: { OPENAI_BASE_URL: "https://api.openai.com/v1" },
       }),
     ).rejects.toThrow(
-      "Missing baseURL configuration (OPENAI_BASE_URL or OPENAI_COMPATIBLE_BASE_URL) for direct route 'openai-compatible/local-model'.",
+      "Missing baseURL configuration (OPENAI_COMPATIBLE_BASE_URL) for direct route 'openai-compatible/local-model'.",
     );
   });
 

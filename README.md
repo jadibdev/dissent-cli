@@ -10,20 +10,30 @@ Run without modifying the target repository:
 npx -y dissent-cli@0.1.0 --help
 ```
 
-Initialize global user configuration (`~/.config/dissent/config.json`) with the default Vercel AI Gateway pool (`openai/gpt-4o-mini`, `google/gemini-2.5-flash`, `zai/glm-4.7-flash`):
+Initialize global user configuration (`~/.config/dissent/config.json`) with the default low-cost Vercel AI Gateway pool (`openai/gpt-4.1-mini`, `google/gemini-2.5-flash`, `alibaba/qwen3-coder-next`):
 
 ```bash
 npx -y dissent-cli@0.1.0 init --yes
 export AI_GATEWAY_API_KEY="your-key"
 ```
 
+### Choosing Your Model Pool (`2` to `16` Witnesses)
+
+The shipped default pool is a **low-cost starting point** (fast, under a penny per review, no bill shock) — not what `dissent-cli` is tuned for. Override it anytime via `--models` (or globally in `~/.config/dissent/config.json` / `DISSENT_MODELS`) using any `2` to `16` models across Vercel AI Gateway or `direct:` providers. Pick **4 distinct providers** if you use `--author-model` so 3 independent witnesses still vote:
+
+| Tier | Example `--models` Pool | Best For |
+|---|---|---|
+| **Low-cost (default)** | `openai/gpt-4.1-mini,google/gemini-2.5-flash,alibaba/qwen3-coder-next` | Fast out-of-the-box reviews & CI smoke checks |
+| **Mid-tier** | `anthropic/claude-haiku-5.5,openai/gpt-5.4-mini,google/gemini-3-flash,alibaba/qwen3-coder-next` | Everyday PRs with 4-provider independence |
+| **Frontier** | `anthropic/claude-sonnet-5.5,openai/gpt-5.4,google/gemini-4-hydrogen,alibaba/qwen3-coder-next` | High-stakes security, architecture, & release PRs |
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `dissent-cli review [target]` | Gating multi-model review on working-tree diff, `--staged`, `--base <ref>`, `--pr <number>`, patch file, or `-` (`--stdin`). Supports `--check <cmd>`, `--check-cwd <dir>`, `--check-timeout <ms>`, `--check-env KEY=VAL`, `--check-env-inherit`, `--show-check-output`, `--evidence <path>`, `--worktree`, `--preset <name>`, `--schema <json\|path>`, `--strict-coverage`, `--author-model <id>`, `--fail-on <severity>`, `--no-epistemic-exit`, `--max-diff-bytes <bytes>`, `--max-context-bytes <bytes>`, `--allow-truncate`, `--include-lockfiles`, `--no-noise-reduction`, `--max-output-tokens <n>` (default `4096`), `--max-input-tokens <n>`, `--max-cost <usd>`, `--trust-repo-config`, `--dry-run`, `--format json`. |
+| `dissent-cli review [target]` | Gating multi-model review on working-tree diff, `--staged`, `--base <ref>`, `--pr <number>`, patch file, or `-` (`--stdin`). Supports `--check <cmd>`, `--check-cwd <dir>`, `--check-timeout <ms>`, `--check-env KEY=VAL`, `--check-env-inherit`, `--show-check-output`, `--evidence <path>`, `--worktree`, `--preset <name>`, `--gate-quorum <any\|majority\|all>`, `--schema <json\|path>`, `--strict-fill-required`, `--strict-coverage`, `--author-model <id>`, `--fail-on <severity>`, `--no-epistemic-exit`, `--max-diff-bytes <bytes>`, `--max-context-bytes <bytes>`, `--allow-truncate`, `--include-lockfiles`, `--no-noise-reduction`, `--max-output-tokens <n>` (default `8192`), `--max-input-tokens <n>`, `--max-cost <usd>`, `--trust-repo-config`, `--dry-run`, `--format json`. |
 | `dissent-cli ask "<question>"` | Non-gating multi-model Q&A (`--prompt-file`, `--stdin`, `-f <path>`, `--cmd <cmd>`, `--max-output-tokens`, `--max-input-tokens`, `--max-cost`, `--trust-repo-config`, `--dry-run`). Never exits `2` or `4`. |
-| `dissent-cli adjudicate <ledger.json>` | Reconcile `--evidence` or `--check` against a saved `dissent-cli/1` envelope (or raw ledger with `--preset <name>`), re-evaluating the preset verdict gate, propagating `reviewCoverage.partial` / `diff.truncated`, and supporting custom `--option` values. |
+| `dissent-cli adjudicate <ledger.json>` | Reconcile `--evidence` or `--check` against a saved `dissent-cli/1` envelope (or raw ledger with `--preset <name>`), re-evaluating the preset verdict gate (supports `--gate-quorum`), propagating `reviewCoverage.partial` / `diff.truncated`, and supporting custom `--option` values. |
 | `dissent-cli presets [name]` | List available versioned presets (`code-review`, `security-audit`, `bug-diagnosis`, `architecture-decision`, `ask-general`) or print a preset bundle. |
 | `dissent-cli init` | Write global config (`~/.config/dissent/config.json`) by default, or non-sensitive project config (`.dissentrc.json`) with `--project`. |
 | `dissent-cli mcp` | Start the hardened stdio MCP server (`dissent_review`, `dissent_ask`, `dissent_adjudicate`, `dissent_list_presets`) with `--workspace <dir>`, `--allow-check <cmd>`, optional `--allow-client-evidence` (non-gating), and per-call `noNoiseReduction` parity. |
@@ -118,7 +128,7 @@ Under `--format json` (and `CliEnvelope.error.code` in `handleReview` / `handleA
 
 ## Trust & Secrets Model
 
-- **Untrusted repository configs:** Global config (`~/.config/dissent/config.json`) is trusted. A repository-local `.dissentrc.json` (contained via `git rev-parse --show-toplevel`) is **untrusted by default**: sensitive keys (`models`, `compare`, `schema`, `preset`, `ignorePatterns`) are ignored/logged under `configOverrides`, `failOn` can only tighten monotonically (never weaken from `clear`/`warnings`), and numeric caps (`maxDiffBytes`, `maxContextBytes`, `timeout`, `maxRetries`, `maxConcurrency`, `maxOutputTokens`) can only tighten below global ceilings unless `--trust-repo-config` is explicitly passed.
+- **Untrusted repository configs:** Global config (`~/.config/dissent/config.json`) is trusted. A repository-local `.dissentrc.json` (contained via `git rev-parse --show-toplevel`) is **untrusted by default**: sensitive keys (`models`, `compare`, `schema`, `preset`, `gateQuorum`, `ignorePatterns`) are ignored/logged under `configOverrides`, `failOn` can only tighten monotonically (never weaken from `clear`/`warnings`), and numeric caps (`maxDiffBytes`, `maxContextBytes`, `timeout`, `maxRetries`, `maxConcurrency`, `maxOutputTokens`) can only tighten below global ceilings unless `--trust-repo-config` is explicitly passed.
 - **Direct vs. Gateway routing:** Routes default to Vercel AI Gateway (`AI_GATEWAY_API_KEY`). Direct routing (`direct:<provider>/<modelId>`) never falls back silently between keys; local OpenAI-compatible endpoints use `OLLAMA_API_KEY`, `VLLM_API_KEY`, and `OPENAI_COMPATIBLE_API_KEY`.
 - **Path & content secret filtering:** `.env*` (excluding `.env.example`, `.env.sample`, `.env.template`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` (with optional extensions), `.npmrc`, `.netrc`, `credentials*`, `secrets*`, `.dockercfg`, and binary files (including both sides of git renames) are stripped before reading/sending prompts (`blockedFiles` in JSON output) unless matched by `--allow-secret-files`. Raw diffs, context files, prompts, and command outputs are scanned for known credential/key patterns before truncation/filtering (exit `1`, `error.code: "secret-content"`, override with `--allow-secret-content`), after blocked secret paths abort with `secret-blocked`.
 - **Child check env scrubbing & containment:** `--check` runs with an allowlisted environment (`PATH`, `HOME`, `TMPDIR`, `CI=1`, `NODE_ENV`, plus standard language toolchain variables such as `NVM_DIR`, `FNM_DIR`, `VOLTA_HOME`, `PYENV_ROOT`, `VIRTUAL_ENV`, `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `GOROOT`, `JAVA_HOME`, `PNPM_HOME`) unless `--check-env-inherit` is passed, and `--check-cwd` is strictly contained within the active repository/worktree root.
@@ -128,4 +138,4 @@ Under `--format json` (and `CliEnvelope.error.code` in `handleReview` / `handleA
 
 - **Heuristic content secret scanning:** Pattern matching catches common key/token prefixes and assignments in reviewed content, but cannot guarantee detection of arbitrary high-entropy or custom-formatted secrets.
 - **Prompt injection from reviewed diffs:** Untrusted diffs and context files are wrapped in random per-message `UNTRUSTED_DATA_<nonce>` delimiters and passed to model witnesses as data, yet adversarial content can still attempt to influence witness reasoning.
-- **Single-witness blocking (`any` quorum):** In gating presets (`code-review`, `security-audit`), any single answered witness flagging a blocking condition triggers exit `2` (`blocked`), so noisy or cheap models can produce false-positive blocks.
+- **Minority dissent vs. majority blocking (`majority` default quorum):** Gating presets (`code-review`, `security-audit`) default to `majority` quorum (`> N/2` triggers hard unsuppressible `blocked`, exit `2`; override via `--gate-quorum <any|majority|all>`). A minority or 50/50 split on a critical field still exits `2` with `status: "review-required"` (suppressible via `--no-epistemic-exit`), and `>= 50%` `contextSufficient: false` escalates to `review-required`. Self-contradictory witness outputs never lose a blocking vote, are excluded from clearing quorum, and are surfaced in `consistencyWarnings`. Witnesses hitting `finishReason: "length"` are reported in `truncatedWitnesses` (default `maxOutputTokens: 8192`).

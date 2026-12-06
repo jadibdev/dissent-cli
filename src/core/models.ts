@@ -2,9 +2,9 @@ import type { LanguageModel } from "ai";
 import { createGateway } from "@ai-sdk/gateway";
 
 export const DEFAULT_MODEL_POOL = [
-  "openai/gpt-4o-mini",
+  "openai/gpt-4.1-mini",
   "google/gemini-2.5-flash",
-  "zai/glm-4.7-flash",
+  "alibaba/qwen3-coder-next",
 ];
 
 const DISALLOWED_LABELS = new Set([

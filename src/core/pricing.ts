@@ -4,7 +4,7 @@ export type GatewayMetadataResult = Awaited<
   ReturnType<ReturnType<typeof createGateway>["getAvailableModels"]>
 >;
 
-export const PRICING_TABLE_DATE = "2026-11-23";
+export const PRICING_TABLE_DATE = "2026-12-06";
 export const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
 export const FALLBACK_MAX_DIFF_BYTES = 120_000;
 export const FALLBACK_MAX_CONTEXT_BYTES = 120_000;
@@ -112,6 +112,11 @@ export const OFFLINE_MODEL_PRICING: Record<
     inputPerMillionUsd: 0.3,
     outputPerMillionUsd: 0.5,
     contextWindowTokens: 131_072,
+  },
+  "alibaba/qwen3-coder-next": {
+    inputPerMillionUsd: 0.5,
+    outputPerMillionUsd: 1.2,
+    contextWindowTokens: 262_144,
   },
   "qwen/qwen-2.5-coder-32b-instruct": {
     inputPerMillionUsd: 0.2,

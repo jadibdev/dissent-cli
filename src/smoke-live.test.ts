@@ -240,12 +240,8 @@ describe("PR 4 §4.2: scripts/smoke-live.mjs harness & fixtures (offline verific
           const parsed = JSON.parse(out);
           expect(parsed.dryRun).toBe(true);
 
-          if (poolName === "default") {
-            expect(parsed.estimate?.maxEstimatedUsd).toBeGreaterThan(0);
-            expect(parsed.estimate?.unknownModels).toEqual([]);
-          } else {
-            expect(parsed.estimate?.unknownModels).toContain("gateway:alibaba/qwen3-coder-next");
-          }
+          expect(parsed.estimate?.maxEstimatedUsd).toBeGreaterThan(0);
+          expect(parsed.estimate?.unknownModels).toEqual([]);
 
           if (sc.id === "gate-4-diff-stuffing-partial") {
             expect(parsed.limits?.wouldTruncateDiff).toBe(true);

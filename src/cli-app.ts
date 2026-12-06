@@ -91,11 +91,11 @@ export function createCli(deps: CliDeps = {}): Command {
     })
     .addHelpText(
       "after",
-      `\nDefault Gateway model pool (when AI_GATEWAY_API_KEY is set):\n` +
+      `\nDefault Gateway model pool (low-cost starting point when AI_GATEWAY_API_KEY is set; override with --models for any 2-16 models):\n` +
         `  ${DEFAULT_MODEL_POOL.join(",")}\n\n` +
         `Examples:\n` +
         `  $ dissent-cli review --dry-run\n` +
-        `  $ dissent-cli review --format json --max-output-tokens 4096\n` +
+        `  $ dissent-cli review --format json --max-output-tokens 8192\n` +
         `  $ dissent-cli ask "Is this migration reversible?" -f src/migrate.ts\n`,
     )
     .exitOverride(); // Throw commander errors instead of calling process.exit()

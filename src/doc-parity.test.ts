@@ -130,7 +130,7 @@ describe("documentation & release hygiene parity", () => {
     }
   });
 
-  it("keeps bundled SKILL.md synchronized with PR 1-3 limits, noise reduction, and verdict honesty", () => {
+  it("keeps bundled SKILL.md synchronized with limits, noise reduction, and verdict honesty", () => {
     const skill = getBundledSkillContent();
     expect(skill).toContain("reviewCoverage");
     expect(skill).toContain("--allow-truncate");

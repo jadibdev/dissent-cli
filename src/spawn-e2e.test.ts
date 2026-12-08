@@ -75,7 +75,7 @@ function runSpawnedCli(
   });
 }
 
-describe("Stage 4: real spawned dist/cli.js E2E, fixture replay, MCP stdio & security", () => {
+describe("real spawned dist/cli.js E2E, fixture replay, MCP stdio & security", () => {
   const tempDirs: string[] = [];
 
   function trackDir(dir: string): string {

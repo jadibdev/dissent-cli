@@ -78,11 +78,11 @@ function initGitRepo(dir: string): void {
   execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
 }
 
-describe("PR 1: Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git Hardening", () => {
+describe("Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git Hardening", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-pr1-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-honesty-"));
   });
 
   afterEach(() => {

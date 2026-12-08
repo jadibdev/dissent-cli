@@ -87,11 +87,11 @@ function makeReviewDeps(
   };
 }
 
-describe("PR 2: dynamic pool limits, schema-aware token estimator & pure-addition dedupe", () => {
+describe("dynamic pool limits, schema-aware token estimator & pure-addition dedupe", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-pr2-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-pool-limits-"));
   });
 
   afterEach(() => {
@@ -427,7 +427,7 @@ describe("PR 2: dynamic pool limits, schema-aware token estimator & pure-additio
     expect(err4).not.toContain("[BLOCKED] maxDiffBytes");
   });
 
-  it("2.3 & §5: over-limit exit-2 stderr, reviewCoverage, and --dry-run overrun report limitingModel and limitingContextWindow", async () => {
+  it("over-limit exit-2 stderr, reviewCoverage, and --dry-run overrun report limitingModel and limitingContextWindow", async () => {
     initGitRepo(tmpDir);
     const bigBody =
       Array.from({ length: 200 }, (_, i) => `export const line_${i} = "${"a".repeat(80)}";`).join(

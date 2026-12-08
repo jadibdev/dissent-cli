@@ -45,14 +45,14 @@ function makeOkAskModel() {
   });
 }
 
-describe("Stage 0 regressions: gate correctness, error envelopes, validation & metadata", () => {
+describe("gate correctness, error envelopes, validation & metadata", () => {
   let tmpDir: string;
   let bigPatch: string;
   let smallPatch: string;
   let emptyPatch: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-stage0-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-envelopes-"));
     bigPatch = path.join(tmpDir, "big.diff");
     smallPatch = path.join(tmpDir, "small.diff");
     emptyPatch = path.join(tmpDir, "empty.diff");
@@ -75,7 +75,7 @@ describe("Stage 0 regressions: gate correctness, error envelopes, validation & m
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("C4-01: truncated diff without --allow-truncate exits 2 (not 3) and emits JSON envelope with diff.truncated=true", async () => {
+  it("truncated diff without --allow-truncate exits 2 (not 3) and emits JSON envelope with diff.truncated=true", async () => {
     let out = "";
     let err = "";
     const code = await main(["review", bigPatch, "--max-diff-bytes", "80", "--format", "json"], {
@@ -93,7 +93,7 @@ describe("Stage 0 regressions: gate correctness, error envelopes, validation & m
     expect(parsed.diff?.truncated).toBe(true);
   });
 
-  it("C4-02 / C4-27 / C4-35: rejects invalid enum flags, invalid --cmd-timeout, and --pr 0 with exit 1", async () => {
+  it("rejects invalid enum flags, invalid --cmd-timeout, and --pr 0 with exit 1", async () => {
     const invalidInvocations: string[][] = [
       ["review", smallPatch, "--format", "xml"],
       ["review", smallPatch, "--context-mode", "bogus"],
@@ -131,7 +131,7 @@ describe("Stage 0 regressions: gate correctness, error envelopes, validation & m
     expect(progRes.exitCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
   });
 
-  it("C4-05 / A1: emits a single JSON error envelope on stdout for every error under --format json", async () => {
+  it("emits a single JSON error envelope on stdout for every error under --format json", async () => {
     // 1. Commander parse error with --format json
     let cmdOut = "";
     const cmdCode = await main(["review", smallPatch, "--timeout", "abc", "--format", "json"], {
@@ -212,7 +212,7 @@ describe("Stage 0 regressions: gate correctness, error envelopes, validation & m
     expect(adjErrJson.gating).toBe(true);
   });
 
-  it("A3 / C4-18: omits inapplicable fields on ask and adjudicate envelopes", async () => {
+  it("omits inapplicable fields on ask and adjudicate envelopes", async () => {
     // ask envelope
     let askOut = "";
     const askRes = await handleAsk(
@@ -305,7 +305,7 @@ describe("Stage 0 regressions: gate correctness, error envelopes, validation & m
     expect(adjEnv).not.toHaveProperty("diff");
   });
 
-  it("A5 / C4-24: --help displays DEFAULT_MODEL_POOL and --dry-run/--format json examples", async () => {
+  it("--help displays DEFAULT_MODEL_POOL and --dry-run/--format json examples", async () => {
     let helpText = "";
     const code = await main(["--help"], {
       stdout: (m) => (helpText += m),
@@ -317,7 +317,7 @@ describe("Stage 0 regressions: gate correctness, error envelopes, validation & m
     expect(helpText).toContain("--format json");
   });
 
-  it("A6 / C4-24 / C4-26: package-meta resolves exact package root, version, schemas dir, and skill path", () => {
+  it("package-meta resolves exact package root, version, schemas dir, and skill path", () => {
     const pkg = JSON.parse(
       fs.readFileSync(path.join(getPackageRoot(), "package.json"), "utf8"),
     ) as { name: string; version: string };

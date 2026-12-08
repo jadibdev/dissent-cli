@@ -23,7 +23,7 @@ import {
 } from "./core/pricing.js";
 import { createDissentMcpServer } from "./mcp.js";
 
-function initGitRepoWithChange(prefix = "dissent-stage3-"): string {
+function initGitRepoWithChange(prefix = "dissent-pricing-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
@@ -71,12 +71,12 @@ function makeCustomCorroborate(
   }) as typeof corroborate;
 }
 
-describe("Stage 3: pricing, preflight, consistency, dry-run, and hardened MCP", () => {
+describe("pricing, preflight, consistency, dry-run, and hardened MCP", () => {
   beforeEach(() => {
     clearGatewayPricingCache();
   });
 
-  describe("pricing & budget estimation (D1-D3, C4-09, C4-12)", () => {
+  describe("pricing & budget estimation", () => {
     it("exports dated offline pricing table and staleness check (>60 days)", () => {
       expect(PRICING_TABLE_DATE).toMatch(/^\d{4}-\d{2}-\d{2}$/);
       expect(OFFLINE_MODEL_PRICING["openai/gpt-4o-mini"]).toBeDefined();
@@ -220,7 +220,7 @@ describe("Stage 3: pricing, preflight, consistency, dry-run, and hardened MCP", 
     });
   });
 
-  describe("complete zero-network --dry-run (D4, C4-19)", () => {
+  describe("complete zero-network --dry-run", () => {
     it("ask --dry-run never runs --cmd and outputs keyPresence, coverage, estimate, wouldRunCmd", async () => {
       const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-dryrun-"));
       const sentinel = path.join(markerDir, "ran.txt");
@@ -289,7 +289,7 @@ describe("Stage 3: pricing, preflight, consistency, dry-run, and hardened MCP", 
     });
   });
 
-  describe("schema guards, preflight coverage, preset options, consistency (E1-E3, C4-16, C4-17, Amendment 3)", () => {
+  describe("schema guards, preflight coverage, preset options, consistency", () => {
     it("rejects root schema without properties (even if type: 'object') and accepts schema with properties", () => {
       expect(() => loadAndNormalizeSchema(JSON.stringify({ type: "object" }))).toThrow(
         /properties/i,
@@ -489,7 +489,7 @@ describe("Stage 3: pricing, preflight, consistency, dry-run, and hardened MCP", 
     });
   });
 
-  describe("hardened MCP server (F1-F7, C4-07, C4-20, Amendment 1)", () => {
+  describe("hardened MCP server", () => {
     it("lazy-loads mcp module from cli-app so non-mcp commands do not load it", async () => {
       const cliAppSrc = fs.readFileSync(path.join(process.cwd(), "src", "cli-app.ts"), "utf8");
       expect(cliAppSrc).not.toMatch(

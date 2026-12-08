@@ -54,11 +54,11 @@ function makeCodeReviewOk(provider: string, modelId: string) {
   });
 }
 
-describe("Stage 2 regressions: 6-target worktrees, check runner, containment & signal partial flush", () => {
+describe("6-target worktrees, check runner, containment & signal partial flush", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-stage2-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-worktree-"));
   });
 
   afterEach(() => {
@@ -70,7 +70,7 @@ describe("Stage 2 regressions: 6-target worktrees, check runner, containment & s
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("C2 / C4-03: --base --check refuses dirty tracked tree without --worktree and checks out HEAD in worktree with --worktree", async () => {
+  it("--base --check refuses dirty tracked tree without --worktree and checks out HEAD in worktree with --worktree", async () => {
     initGitRepo(tmpDir);
     execFileSync("git", ["checkout", "-b", "feature"], { cwd: tmpDir, stdio: "ignore" });
     fs.writeFileSync(path.join(tmpDir, "app.ts"), "export const v = 2;\n", "utf8");
@@ -125,7 +125,7 @@ describe("Stage 2 regressions: 6-target worktrees, check runner, containment & s
     expect(JSON.parse(okOut).status).toBe("confirmed");
   });
 
-  it("C3 / C4-22: loadContext with gitRev never falls back to host disk and marks missing revision files unavailable", () => {
+  it("loadContext with gitRev never falls back to host disk and marks missing revision files unavailable", () => {
     initGitRepo(tmpDir);
     // File exists on working tree ONLY, NOT in HEAD
     fs.writeFileSync(path.join(tmpDir, "untracked-only.ts"), "WORKING_TREE_LEAK\n", "utf8");
@@ -142,7 +142,7 @@ describe("Stage 2 regressions: 6-target worktrees, check runner, containment & s
     expect(ctx.omittedFiles).toContain("untracked-only.ts");
   });
 
-  it("C6 / C4-11: fetchPrHeadRef & createIsolatedWorktree support non-origin remote refs and clean temporary refs", async () => {
+  it("fetchPrHeadRef & createIsolatedWorktree support non-origin remote refs and clean temporary refs", async () => {
     const bareRemote = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-bare-remote-"));
     try {
       execFileSync("git", ["init", "--bare", bareRemote], { stdio: "ignore" });
@@ -187,7 +187,7 @@ describe("Stage 2 regressions: 6-target worktrees, check runner, containment & s
     }
   });
 
-  it("Blocking Amendment 4 / C1 / C4 / C7: enforces --check-cwd containment, --check-timeout, --check-env, toolchain vars, and --show-check-output", async () => {
+  it("enforces --check-cwd containment, --check-timeout, --check-env, toolchain vars, and --show-check-output", async () => {
     initGitRepo(tmpDir);
     const subDir = path.join(tmpDir, "packages", "sub");
     fs.mkdirSync(subDir, { recursive: true });
@@ -275,7 +275,7 @@ describe("Stage 2 regressions: 6-target worktrees, check runner, containment & s
     }
   });
 
-  it("C4-30 / C5 / C4-31: caps combined stdout+stderr to 4 KB and maps exit 9009 / 127 / external signal to unknown", async () => {
+  it("caps combined stdout+stderr to 4 KB and maps exit 9009 / 127 / external signal to unknown", async () => {
     // 1. Combined 4 KB cap across stdout and stderr
     const res = await runCheckCommand(
       "node -e \"process.stdout.write('A'.repeat(3000)); process.stderr.write('B'.repeat(3000));\"",
@@ -297,7 +297,7 @@ describe("Stage 2 regressions: 6-target worktrees, check runner, containment & s
     expect(explicit127.outcome).toBe("unknown");
   });
 
-  it("A2 / C4-21: aborts slow run cleanly on SIGINT/SIGTERM and flushes settled partial ledger + cleans worktree", async () => {
+  it("aborts slow run cleanly on SIGINT/SIGTERM and flushes settled partial ledger + cleans worktree", async () => {
     initGitRepo(tmpDir);
     fs.writeFileSync(path.join(tmpDir, "app.ts"), "export const v = 2;\n", "utf8");
 

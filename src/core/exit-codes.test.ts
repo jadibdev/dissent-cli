@@ -144,7 +144,7 @@ describe("exit-codes.ts", () => {
     expect(res.status).toBe("blocked");
     expect(res.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
 
-    // B3: --no-epistemic-exit NEVER suppresses blocked
+    // --no-epistemic-exit NEVER suppresses blocked
     const notSuppressed = computeStatusAndExitCode({
       gating: true,
       answeredCount: 3,
@@ -156,7 +156,7 @@ describe("exit-codes.ts", () => {
     expect(notSuppressed.status).toBe("blocked");
     expect(notSuppressed.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
 
-    // B3: blocked beats answered=1 and uncertain even with noEpistemicExit
+    // blocked beats answered=1 and uncertain even with noEpistemicExit
     const answeredOneBlocked = computeStatusAndExitCode({
       gating: true,
       answeredCount: 1,

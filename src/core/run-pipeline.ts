@@ -437,7 +437,7 @@ export async function adjudicateStoredRun(
     verdictGateBlocked: analyzeRes.value.gateEnvelope?.blocked ?? false,
   });
 
-  // Blocking Amendment 1: client-supplied evidence / structural receipts are non-gating
+  // Client-supplied evidence / structural receipts are non-gating
   // without a server-executed check bound to the verified diff.
   let effectiveVerdict = adj.verdict;
   let nonGatingNote = "";

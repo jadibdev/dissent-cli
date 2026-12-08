@@ -59,18 +59,18 @@ function makeCodeReviewMock(
   });
 }
 
-describe("Stage 1 regressions: trust boundaries, secrets, DI seam, UTF-8 & prompt-injection hardening", () => {
+describe("trust boundaries, secrets, DI seam, UTF-8 & prompt-injection hardening", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-stage1-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-trust-"));
   });
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("C4-08 / C4-13 / C4-34: enforces monotonic config merge, resolves schema relative to config dir, rejects dead keys, and honors trusted ignorePatterns", async () => {
+  it("enforces monotonic config merge, resolves schema relative to config dir, rejects dead keys, and honors trusted ignorePatterns", async () => {
     initGitRepo(tmpDir);
     const globalCfg = path.join(tmpDir, "global.json");
     fs.writeFileSync(
@@ -184,7 +184,7 @@ describe("Stage 1 regressions: trust boundaries, secrets, DI seam, UTF-8 & promp
     expect(diffRes.meta.omittedFiles).toContain("ignored/gen.ts");
   });
 
-  it("B8 / C4-12: DI seam honors deps.cwd and deps.env (DISSENT_MODELS) over process values", async () => {
+  it("DI seam honors deps.cwd and deps.env (DISSENT_MODELS) over process values", async () => {
     initGitRepo(tmpDir);
     fs.writeFileSync(path.join(tmpDir, "app.ts"), "export const a = 1;\n", "utf8");
     const relSchema = path.join(tmpDir, "local-schema.json");
@@ -215,7 +215,7 @@ describe("Stage 1 regressions: trust boundaries, secrets, DI seam, UTF-8 & promp
     ]);
   });
 
-  it("B1-B5 / C4-04 / C4-15: blocks secret renames, explicit secret/missing -f, widens deny list, uses real globbing, and expands -f globs", async () => {
+  it("blocks secret renames, explicit secret/missing -f, widens deny list, uses real globbing, and expands -f globs", async () => {
     expect(isSecretPath(".env")).toBe(true);
     expect(isSecretPath(".env.example")).toBe(false);
     expect(isSecretPath(".env.sample")).toBe(false);
@@ -231,7 +231,7 @@ describe("Stage 1 regressions: trust boundaries, secrets, DI seam, UTF-8 & promp
     expect(isSecretPath(".aws/credentials")).toBe(true);
     expect(isSecretPath(".docker/config.json")).toBe(true);
 
-    // Real globbing (C4-15 / B3): "key" must NOT allow "server.key"
+    // Real globbing: "key" must NOT allow "server.key"
     expect(filterFiles(["server.key"], { allowSecretFiles: ["key"] }).blocked).toEqual([
       "server.key",
     ]);
@@ -310,7 +310,7 @@ describe("Stage 1 regressions: trust boundaries, secrets, DI seam, UTF-8 & promp
     expect(ctx.blockedFiles).toContain("src/.env");
   });
 
-  it("B6 / B7: detects content secrets across diff, context, and ask --cmd without echoing value, with --allow-secret-content override and zero false positives on repo", async () => {
+  it("detects content secrets across diff, context, and ask --cmd without echoing value, with --allow-secret-content override and zero false positives on repo", async () => {
     // Construct patterns dynamically so static scanners on test source remain clean
     const awsKey = "AKIA" + "1234567890ABCDEF";
     const ghToken = "ghp_" + "A".repeat(36);
@@ -409,7 +409,7 @@ describe("Stage 1 regressions: trust boundaries, secrets, DI seam, UTF-8 & promp
     }
   });
 
-  it("C4-28 / C4-29: truncates UTF-8 safely without U+FFFD and separates omittedFiles from blockedFiles", () => {
+  it("truncates UTF-8 safely without U+FFFD and separates omittedFiles from blockedFiles", () => {
     initGitRepo(tmpDir);
     const emoji = "🚀".repeat(50);
     const utf8Patch = path.join(tmpDir, "utf8.diff");
@@ -448,7 +448,7 @@ describe("Stage 1 regressions: trust boundaries, secrets, DI seam, UTF-8 & promp
     expect(mixedRes.meta.blockedFiles).toEqual([]);
   });
 
-  it("A4 / G1 / G2 / C4-06 / C4-25: wraps payload in unpredictable nonce fences, emits deterministic instructionsHash, and surfaces promptInjectionSuspected without blocking", async () => {
+  it("wraps payload in unpredictable nonce fences, emits deterministic instructionsHash, and surfaces promptInjectionSuspected without blocking", async () => {
     initGitRepo(tmpDir);
     const canaryPatch = path.join(tmpDir, "canary.diff");
     fs.writeFileSync(

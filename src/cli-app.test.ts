@@ -588,7 +588,7 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
     }
   });
 
-  it("end-to-end C1: B2 adjudicate re-evaluates gate, B3 --no-epistemic-exit never suppresses blocked, B4 envelope.gate & text banner", async () => {
+  it("end-to-end: adjudicate re-evaluates gate, --no-epistemic-exit never suppresses blocked, envelope.gate & text banner", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-c1-e2e-"));
     const tmpPatch = path.join(tmpDir, "change.diff");
     const ledgerPath = path.join(tmpDir, "blocked-envelope.json");
@@ -641,7 +641,7 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
       });
 
     try {
-      // 1. Unanimous blocking review with --save-ledger and text output (B4)
+      // 1. Unanimous blocking review with --save-ledger and text output
       let textOut = "";
       const revCode = await main(["review", tmpPatch, "--save-ledger", ledgerPath], {
         stdout: (m) => (textOut += m),
@@ -663,7 +663,7 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
       expect(savedEnv.gate.blocked).toBe(true);
       expect(savedEnv.gate.triggeredBy).toEqual(["a", "b"]);
 
-      // 2. B2: adjudicate with a passing check MUST still exit 2 (blocked)
+      // 2. adjudicate with a passing check MUST still exit 2 (blocked)
       let adjOut = "";
       const adjCode = await main(
         ["adjudicate", ledgerPath, "--check", 'node -e "process.exit(0)"', "--format", "json"],
@@ -674,7 +674,7 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
       expect(parsedAdj.status).toBe("blocked");
       expect(parsedAdj.gate.blocked).toBe(true);
 
-      // 3. B3: --no-epistemic-exit with blocked + answered = 1 MUST still exit 2 (blocked)
+      // 3. --no-epistemic-exit with blocked + answered = 1 MUST still exit 2 (blocked)
       let oneOut = "";
       const oneCode = await main(["review", tmpPatch, "--no-epistemic-exit", "--format", "json"], {
         stdout: (m) => (oneOut += m),
@@ -692,7 +692,7 @@ describe("cli-app.ts main(argv, deps) in-process integration tests", () => {
       expect(oneCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
       expect(JSON.parse(oneOut).status).toBe("blocked");
 
-      // 4. B3: --no-epistemic-exit with blocked + uncertain MUST still exit 2 (blocked)
+      // 4. --no-epistemic-exit with blocked + uncertain MUST still exit 2 (blocked)
       const evPath = path.join(tmpDir, "uncertain-ev.json");
       fs.writeFileSync(
         evPath,

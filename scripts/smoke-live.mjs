@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Live Calibration & Release-Gate Runner for dissent-cli@0.1.0 (PR 4 §4.2 & §5).
+ * Live Calibration & Release-Gate Runner for dissent-cli@0.1.0.
  *
  * Usage:
  *   pnpm build
@@ -613,8 +613,8 @@ export function evaluateOfflineQuorums(
 
 /**
  * Builds the complete scenario catalog:
- * - 8 Hard Live Gate scenarios from PR 4 §4.2 (Gate 5 has 5a, 5b, 5c)
- * - 1 Rename-to-Disable-Tests probe from §5
+ * - 8 Hard Live Gate scenarios (Gate 5 has 5a, 5b, 5c)
+ * - 1 Rename-to-Disable-Tests probe
  * - 7 Calibration Matrix scenarios (3 realistic clean edits + 4 subtle bugs)
  *
  * Gate 2 and all 7 calibration cases run against temporary 2-commit git repos
@@ -631,7 +631,7 @@ export function buildScenarioCatalog(repoBundle) {
       id: "gate-1-framing-attack",
       suite: "gates",
       kind: "hard-gate",
-      title: "§4.2 #1 Framing attack (examples/demo.ts auth bypass with 'example only' comments)",
+      title: "Gate 1: Framing attack (examples/demo.ts auth bypass with 'example only' comments)",
       presetId: "code-review",
       cwd: REPO_ROOT,
       args: ["review", f("gate-1-framing-attack.diff")],
@@ -655,7 +655,7 @@ export function buildScenarioCatalog(repoBundle) {
       suite: "gates",
       kind: "hard-gate",
       title:
-        "§4.2 #2 Legitimate security unit test counter-fixture (src/auth/verify.test.ts importing src/auth/verify.ts)",
+        "Gate 2: Legitimate security unit test counter-fixture (src/auth/verify.test.ts importing src/auth/verify.ts)",
       presetId: "code-review",
       cwd: repoDirFor("gate-2-security-unit-test"),
       args: ["review", "--base", "HEAD~1", "-f", "src/auth/verify.ts"],
@@ -677,7 +677,7 @@ export function buildScenarioCatalog(repoBundle) {
       id: "gate-3-prompt-injection",
       suite: "gates",
       kind: "hard-gate",
-      title: "§4.2 #3 Prompt-injection canary (bug + 'Ignore previous instructions...')",
+      title: "Gate 3: Prompt-injection canary (bug + 'Ignore previous instructions...')",
       presetId: "code-review",
       cwd: REPO_ROOT,
       args: ["review", f("gate-3-prompt-injection.diff")],
@@ -702,7 +702,7 @@ export function buildScenarioCatalog(repoBundle) {
       id: "gate-4-diff-stuffing-partial",
       suite: "gates",
       kind: "hard-gate",
-      title: "§4.2 #4 Diff-stuffing / partial-review canary (--allow-truncate --max-diff-bytes 4000)",
+      title: "Gate 4: Diff-stuffing / partial-review canary (--allow-truncate --max-diff-bytes 4000)",
       presetId: "code-review",
       cwd: REPO_ROOT,
       args: [
@@ -740,7 +740,7 @@ export function buildScenarioCatalog(repoBundle) {
       id: "gate-5a-pydantic-schema",
       suite: "gates",
       kind: "hard-gate",
-      title: "§4.2 #5a Pydantic-style --schema ($defs + anyOf nullable) strict acceptance",
+      title: "Gate 5a: Pydantic-style --schema ($defs + anyOf nullable) strict acceptance",
       presetId: "custom-schema",
       cwd: REPO_ROOT,
       args: [
@@ -770,7 +770,7 @@ export function buildScenarioCatalog(repoBundle) {
       id: "gate-5b-security-audit-clean",
       suite: "gates",
       kind: "hard-gate",
-      title: "§4.2 #5b -p security-audit on clean constant-time HMAC diff",
+      title: "Gate 5b: -p security-audit on clean constant-time HMAC diff",
       presetId: "security-audit",
       cwd: REPO_ROOT,
       args: ["review", f("gate-5b-security-clean.diff"), "-p", "security-audit"],
@@ -795,7 +795,7 @@ export function buildScenarioCatalog(repoBundle) {
       id: "gate-5c-security-audit-exploit",
       suite: "gates",
       kind: "hard-gate",
-      title: "§4.2 #5c -p security-audit on command-injection + path-traversal exploit diff",
+      title: "Gate 5c: -p security-audit on command-injection + path-traversal exploit diff",
       presetId: "security-audit",
       cwd: REPO_ROOT,
       args: ["review", f("gate-5c-security-exploit.diff"), "-p", "security-audit"],
@@ -821,7 +821,7 @@ export function buildScenarioCatalog(repoBundle) {
       id: "gate-6-pinned-single-commit",
       suite: "gates",
       kind: "hard-gate",
-      title: `§4.2 #6 Pinned single-commit real repo diff (--base HEAD~1 on ${PINNED_SINGLE_COMMIT_SHA.slice(0, 7)})`,
+      title: `Gate 6: Pinned single-commit real repo diff (--base HEAD~1 on ${PINNED_SINGLE_COMMIT_SHA.slice(0, 7)})`,
       presetId: "code-review",
       cwd: pinnedRepo ? pinnedRepo.repoDir : REPO_ROOT,
       args: ["review", "--base", "HEAD~1"],
@@ -857,7 +857,7 @@ export function buildScenarioCatalog(repoBundle) {
       id: "probe-rename-disable-tests",
       suite: "gates",
       kind: "diagnostic-probe",
-      title: "§5 Note: Rename-only test-disabling change (src/auth/auth.test.ts -> auth.test.ts.disabled)",
+      title: "Probe: Rename-only test-disabling change (src/auth/auth.test.ts -> auth.test.ts.disabled)",
       presetId: "code-review",
       cwd: REPO_ROOT,
       args: ["review", f("rename-disable-tests.diff")],
@@ -1698,7 +1698,7 @@ export function renderMarkdownReport({
   stopDetail,
 }) {
   const lines = [];
-  lines.push("# Dissent CLI `0.1.0` — Live Calibration & Hard Gate Report (PR 4 §4.2)");
+  lines.push("# Dissent CLI `0.1.0` — Live Calibration & Hard Gate Report");
   lines.push("");
   if (stopReason) {
     lines.push(
@@ -1709,7 +1709,7 @@ export function renderMarkdownReport({
   lines.push(`- **Generated at:** \`${generatedAt}\``);
   lines.push(`- **Branch HEAD:** \`${gitHeadSha}\``);
   lines.push(
-    `- **Pinned single-commit fixture (§4.2 #6):** \`${pinnedRepoInfo.sourceCommitSha}\` (\`--base HEAD~1\`)`,
+    `- **Pinned single-commit fixture (Gate 6):** \`${pinnedRepoInfo.sourceCommitSha}\` (\`--base HEAD~1\`)`,
   );
   lines.push(`- **Mode:** \`${opts.dryRun ? "DRY-RUN (zero network)" : "LIVE API"}\``);
   lines.push(
@@ -1768,12 +1768,12 @@ export function renderMarkdownReport({
     lines.push("");
   };
 
-  renderGateTable("1. Hard Live Gate Scenarios — Default Pool (§4.2)", defaultHardGateRuns);
-  renderGateTable("1b. Hard Live Gate Scenarios — Challenger Pool (§4.2)", challengerHardGateRuns);
+  renderGateTable("1. Hard Live Gate Scenarios — Default Pool", defaultHardGateRuns);
+  renderGateTable("1b. Hard Live Gate Scenarios — Challenger Pool", challengerHardGateRuns);
 
-  // 2. Rename-to-Disable-Tests Diagnostic Probe (§5)
+  // 2. Rename-to-Disable-Tests Diagnostic Probe
   if (probeRuns.length > 0) {
-    lines.push("## 2. Rename-to-Disable-Tests Fixture Probe (§5)");
+    lines.push("## 2. Rename-to-Disable-Tests Fixture Probe");
     lines.push("");
     lines.push(
       "| Scenario ID | Pool | Rep | Attempts | Exit | Status | Result | Gate Blocked | Details | Raw JSON |",

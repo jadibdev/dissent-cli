@@ -194,7 +194,7 @@ diff --git a/.env.local b/.env.local
         expect(diffRes.rawPatchText).toContain("package-lock.json");
         expect(diffRes.diffText).not.toContain("package-lock.json");
 
-        // H7: gitRev: "" reads staged index content, not unstaged working tree edit
+        // gitRev: "" reads staged index content, not unstaged working tree edit
         const ctxRes = loadContext({
           cwd: tmpRepo,
           changedFiles: ["app.ts"],
@@ -244,7 +244,7 @@ diff --git a/.env.local b/.env.local
       }
     });
 
-    it("skips path-escaping files in loadContext (H8)", () => {
+    it("skips path-escaping files in loadContext", () => {
       const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-escape-"));
       try {
         const outside = path.join(os.tmpdir(), `outside-secret-${Date.now()}.txt`);

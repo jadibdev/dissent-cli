@@ -116,7 +116,7 @@ function makeFakeEnvelope({
   };
 }
 
-describe("PR 4 §4.2: scripts/smoke-live.mjs harness & fixtures (offline verification)", () => {
+describe("scripts/smoke-live.mjs harness & fixtures (offline verification)", () => {
   it("validates all fixtures, temp repos with -f caller attachment, and executes real CLI --dry-run on EVERY scenario for BOTH default and challenger pools", async () => {
     const repoBundle = createAllFixtureRepos(REPO_ROOT);
     try {
@@ -198,7 +198,7 @@ describe("PR 4 §4.2: scripts/smoke-live.mjs harness & fixtures (offline verific
       );
       expect(PINNED_SINGLE_COMMIT_SHA).toMatch(/^[0-9a-f]{40}$/);
 
-      // §5 Probe: Rename-to-disable-tests
+      // Probe: Rename-to-disable-tests
       const renameLoaded = loadDiff({
         cwd: REPO_ROOT,
         patchFile: path.join(FIXTURES_DIR, "rename-disable-tests.diff"),

@@ -86,11 +86,11 @@ function makeReviewDeps(
   };
 }
 
-describe("PR 3: signal hygiene, anti-framing, deterministic facts, rename reduction & unknown-window override", () => {
+describe("signal hygiene, anti-framing, deterministic facts, rename reduction & unknown-window override", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-pr3-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-signal-"));
   });
 
   afterEach(() => {
@@ -331,7 +331,7 @@ describe("PR 3: signal hygiene, anti-framing, deterministic facts, rename reduct
       editModule.replace("edit_0 = 0;", "edit_0 = 999;"),
       "utf8",
     );
-    // Whitespace-only hunk + @generated file must NOT be stripped (D6)
+    // Whitespace-only hunk + @generated file must NOT be stripped
     fs.writeFileSync(path.join(tmpDir, "existing.ts"), "  export const v = 1;\n", "utf8");
     fs.writeFileSync(
       path.join(tmpDir, "generated-claim.ts"),
@@ -488,7 +488,7 @@ describe("PR 3: signal hygiene, anti-framing, deterministic facts, rename reduct
     expect(secretRes.envelope?.error?.code).toBe("secret-blocked");
   });
 
-  it("§5 handoff: unknown-window models honour explicit CLI --max-diff-bytes and --max-context-bytes with [limits] warning while untrusted .dissentrc.json remains clamped", async () => {
+  it("unknown-window models honour explicit CLI --max-diff-bytes and --max-context-bytes with [limits] warning while untrusted .dissentrc.json remains clamped", async () => {
     initGitRepo(tmpDir);
     fs.writeFileSync(path.join(tmpDir, "existing.ts"), "export const v = 2;\n", "utf8");
 

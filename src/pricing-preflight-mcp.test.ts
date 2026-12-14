@@ -16,9 +16,12 @@ import { resolvePreset } from "./core/presets.js";
 import {
   PRICING_TABLE_DATE,
   OFFLINE_MODEL_PRICING,
+  GATEWAY_CACHE_TTL_MS,
   isPricingTableStale,
   estimateInputTokensPerWitness,
   estimateRunCost,
+  computeActualCost,
+  fetchGatewayCatalogCached,
   fetchGatewayPricingCached,
   clearGatewayPricingCache,
 } from "./core/pricing.js";
@@ -1190,6 +1193,146 @@ describe("pricing, preflight, consistency, dry-run, and hardened MCP", () => {
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
+    });
+
+    it("prices tiered gateway models at highest tier for --max-cost and matches exact tier for computeActualCost", async () => {
+      const dir = initGitRepoWithChange("dissent-pr1b-tiers-");
+      try {
+        const tieredMetadata = async () => ({
+          data: [
+            {
+              id: "alibaba/tiered-test-a",
+              context_window: 131_072,
+              tags: ["structured-output"],
+              pricing: {
+                input: "0.000001",
+                output: "0.000002",
+                input_tiers: [
+                  { cost: "0.000001", min: 0, max: 32_000 },
+                  { cost: "0.000005", min: 32_000 },
+                ],
+                output_tiers: [
+                  { cost: "0.000002", min: 0, max: 32_000 },
+                  { cost: "0.000010", min: 32_000 },
+                ],
+              },
+            },
+            {
+              id: "anthropic/tiered-test-b",
+              context_window: 200_000,
+              tags: ["structured-output"],
+              pricing: {
+                input: "0.000001",
+                output: "0.000002",
+              },
+            },
+          ],
+        });
+
+        // Estimate with tiered metadata must use highest tier ($5/M in, $10/M out) rather than base ($1/M, $2/M).
+        // For 1000 input + 8192 output tokens on model A alone:
+        //   base tier = (1000/1e6)*1 + (8192/1e6)*2 = $0.017384
+        //   high tier = (1000/1e6)*5 + (8192/1e6)*10 = $0.086920
+        // + model B ($0.017384) -> total ~$0.104 > $0.05 cap, whereas base-only total (~$0.035) would falsely pass!
+        const fetched = await fetchGatewayCatalogCached(undefined, {
+          fetchMetadata: tieredMetadata,
+        });
+        const est = estimateRunCost({
+          routes: ["gateway:alibaba/tiered-test-a", "gateway:anthropic/tiered-test-b"],
+          estimatedInputTokensPerWitness: 1000,
+          maxOutputTokensPerWitness: 8192,
+          livePricing: fetched.pricing,
+        });
+        expect(est.maxEstimatedUsd).toBeGreaterThan(0.1);
+
+        // Enforce --max-cost 0.05 via CLI: must reject BEFORE spend using high tier
+        clearGatewayPricingCache();
+        let called = false;
+        let capErr = "";
+        const capCode = await main(
+          [
+            "review",
+            "--dry-run",
+            "--fetch-pricing",
+            "--max-cost",
+            "0.05",
+            "--models",
+            "alibaba/tiered-test-a,anthropic/tiered-test-b",
+          ],
+          {
+            cwd: dir,
+            stdout: () => {},
+            stderr: (m) => (capErr += m),
+            fetchGatewayMetadata: tieredMetadata,
+            customCorroborate: makeCustomCorroborate(
+              () => CLEAN_REVIEW_OUTCOME,
+              () => {
+                called = true;
+              },
+            ),
+          },
+        );
+        expect(capCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+        expect(capErr).toContain("exceeds --max-cost limit");
+        expect(called).toBe(false);
+
+        // Actual cost matches base tier for 1,000 input tokens and high tier for 40,000 input tokens
+        const lowCost = computeActualCost(
+          { w1: { inputTokens: 1_000, outputTokens: 1_000 } },
+          { w1: "gateway:alibaba/tiered-test-a" },
+          fetched.pricing,
+        );
+        expect(lowCost).toBeCloseTo(0.003, 6);
+
+        const highCost = computeActualCost(
+          { w1: { inputTokens: 40_000, outputTokens: 1_000 } },
+          { w1: "gateway:alibaba/tiered-test-a" },
+          fetched.pricing,
+        );
+        expect(highCost).toBeCloseTo(0.21, 6);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("expires gateway metadata cache after GATEWAY_CACHE_TTL_MS (24h)", async () => {
+      let calls = 0;
+      const t0 = 1_700_000_000_000;
+      const fetcher = async () => {
+        calls++;
+        return {
+          data: [
+            {
+              id: "custom/ttl-model",
+              pricing: {
+                input: calls === 1 ? "0.000001" : "0.000002",
+                output: "0.000004",
+              },
+            },
+          ],
+        };
+      };
+
+      const first = await fetchGatewayCatalogCached(undefined, {
+        fetchMetadata: fetcher,
+        nowMs: t0,
+      });
+      expect(calls).toBe(1);
+      expect(first.pricing["custom/ttl-model"]?.inputPerMillionUsd).toBe(1);
+
+      const hit = await fetchGatewayCatalogCached(undefined, {
+        fetchMetadata: fetcher,
+        nowMs: t0 + GATEWAY_CACHE_TTL_MS - 1_000,
+      });
+      expect(calls).toBe(1);
+      expect(hit.pricing["custom/ttl-model"]?.inputPerMillionUsd).toBe(1);
+
+      const refreshed = await fetchGatewayCatalogCached(undefined, {
+        fetchMetadata: fetcher,
+        nowMs: t0 + GATEWAY_CACHE_TTL_MS,
+      });
+      expect(calls).toBe(2);
+      expect(refreshed.pricing["custom/ttl-model"]?.inputPerMillionUsd).toBe(2);
     });
   });
 });

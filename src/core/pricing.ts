@@ -13,12 +13,21 @@ const STALE_DAYS = 60;
 const MS_PER_DAY = 86_400_000;
 
 export const GATEWAY_MODELS_ENDPOINT = "https://ai-gateway.vercel.sh/v1/models";
+export const GATEWAY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export interface PricingTier {
+  costPerMillionUsd: number;
+  min?: number | undefined;
+  max?: number | undefined;
+}
 
 export interface ModelPricingEntry {
   inputPerMillionUsd: number;
   outputPerMillionUsd: number;
   contextWindowTokens?: number | undefined;
   tags?: string[] | undefined;
+  inputTiers?: PricingTier[] | undefined;
+  outputTiers?: PricingTier[] | undefined;
 }
 
 export interface GatewayCatalogEntry {
@@ -27,6 +36,14 @@ export interface GatewayCatalogEntry {
   outputPerMillionUsd?: number | undefined;
   contextWindowTokens?: number | undefined;
   tags?: string[] | undefined;
+  inputTiers?: PricingTier[] | undefined;
+  outputTiers?: PricingTier[] | undefined;
+}
+
+export interface RawGatewayPricingTier {
+  cost?: string | number | undefined;
+  min?: number | undefined;
+  max?: number | undefined;
 }
 
 export interface RawGatewayModelItem {
@@ -36,6 +53,10 @@ export interface RawGatewayModelItem {
     output?: string | number | undefined;
     inputTokens?: string | number | undefined;
     outputTokens?: string | number | undefined;
+    input_tiers?: RawGatewayPricingTier[] | undefined;
+    output_tiers?: RawGatewayPricingTier[] | undefined;
+    inputTiers?: RawGatewayPricingTier[] | undefined;
+    outputTiers?: RawGatewayPricingTier[] | undefined;
   } | null;
   contextWindow?: number | string | undefined;
   context_window?: number | string | undefined;
@@ -155,10 +176,12 @@ export const OFFLINE_MODEL_PRICING: Record<
 
 let cachedGatewayPricing: Record<string, ModelPricingEntry> | null = null;
 let cachedGatewayCatalog: Record<string, GatewayCatalogEntry> | null = null;
+let cachedGatewayFetchedAtMs = 0;
 
 export function clearGatewayPricingCache(): void {
   cachedGatewayPricing = null;
   cachedGatewayCatalog = null;
+  cachedGatewayFetchedAtMs = 0;
 }
 
 export function isPricingTableStale(now: Date = new Date(), maxAgeDays = STALE_DAYS): boolean {
@@ -336,22 +359,71 @@ function extractRawGatewayModels(meta: RawGatewayMetadataResponse): RawGatewayMo
   return [];
 }
 
+function parsePricingTiers(
+  rawTiers: RawGatewayPricingTier[] | undefined,
+): PricingTier[] | undefined {
+  if (!Array.isArray(rawTiers) || rawTiers.length === 0) return undefined;
+  const parsed: PricingTier[] = [];
+  for (const t of rawTiers) {
+    if (!t || typeof t !== "object") continue;
+    const costPerToken = t.cost !== undefined ? Number(t.cost) : Number.NaN;
+    if (!Number.isFinite(costPerToken) || costPerToken < 0) continue;
+    parsed.push({
+      costPerMillionUsd: Number((costPerToken * 1_000_000).toFixed(6)),
+      ...(typeof t.min === "number" && Number.isFinite(t.min) ? { min: t.min } : {}),
+      ...(typeof t.max === "number" && Number.isFinite(t.max) ? { max: t.max } : {}),
+    });
+  }
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+function maxTierRate(basePerMillionUsd: number, tiers?: PricingTier[]): number {
+  if (!tiers || tiers.length === 0) return basePerMillionUsd;
+  let max = basePerMillionUsd;
+  for (const t of tiers) {
+    if (t.costPerMillionUsd > max) max = t.costPerMillionUsd;
+  }
+  return max;
+}
+
+function resolveRateForTokenCount(
+  worstCaseRatePerMillionUsd: number,
+  tiers: PricingTier[] | undefined,
+  promptTokens: number,
+): number {
+  if (!tiers || tiers.length === 0) return worstCaseRatePerMillionUsd;
+  const matching = tiers.filter(
+    (t) =>
+      (t.min === undefined || promptTokens >= t.min) &&
+      (t.max === undefined || promptTokens < t.max),
+  );
+  if (matching.length === 0) {
+    return worstCaseRatePerMillionUsd;
+  }
+  return matching.reduce((best, cur) => Math.max(best, cur.costPerMillionUsd), 0);
+}
+
 /**
  * Fetches and caches Vercel AI Gateway model metadata (pricing, context windows, capability tags).
  * Uses the public unauthenticated `/v1/models` catalog endpoint first ($0.00 spend, preserves `tags`
  * and `context_window`), falling back to `provider.getAvailableModels()` when an API key is present.
+ * Applies a 24h cache TTL by default and prices tiered models at their highest tier for worst-case caps.
  */
 export async function fetchGatewayCatalogCached(
   gatewayApiKey?: string,
   deps?: {
     fetchMetadata?: () => Promise<RawGatewayMetadataResponse>;
     fetchImpl?: typeof fetch;
+    nowMs?: number | undefined;
+    ttlMs?: number | undefined;
   },
 ): Promise<{
   pricing: Record<string, ModelPricingEntry>;
   catalog: Record<string, GatewayCatalogEntry>;
 }> {
-  if (cachedGatewayPricing && cachedGatewayCatalog) {
+  const nowMs = deps?.nowMs ?? Date.now();
+  const ttlMs = deps?.ttlMs ?? GATEWAY_CACHE_TTL_MS;
+  if (cachedGatewayPricing && cachedGatewayCatalog && nowMs - cachedGatewayFetchedAtMs < ttlMs) {
     return { pricing: cachedGatewayPricing, catalog: cachedGatewayCatalog };
   }
 
@@ -400,19 +472,38 @@ export async function fetchGatewayCatalogCached(
 
     let inputPerMillionUsd: number | undefined;
     let outputPerMillionUsd: number | undefined;
+    let inputTiers: PricingTier[] | undefined;
+    let outputTiers: PricingTier[] | undefined;
     if (model.pricing) {
+      inputTiers = parsePricingTiers(model.pricing.input_tiers ?? model.pricing.inputTiers);
+      outputTiers = parsePricingTiers(model.pricing.output_tiers ?? model.pricing.outputTiers);
       const rawIn = model.pricing.input ?? model.pricing.inputTokens;
       const rawOut = model.pricing.output ?? model.pricing.outputTokens;
-      const inPerToken = rawIn !== undefined ? Number(rawIn) : Number.NaN;
-      const outPerToken = rawOut !== undefined ? Number(rawOut) : Number.NaN;
-      if (Number.isFinite(inPerToken) && Number.isFinite(outPerToken)) {
-        inputPerMillionUsd = Number((inPerToken * 1_000_000).toFixed(6));
-        outputPerMillionUsd = Number((outPerToken * 1_000_000).toFixed(6));
+      const baseInPerToken = rawIn !== undefined ? Number(rawIn) : Number.NaN;
+      const baseOutPerToken = rawOut !== undefined ? Number(rawOut) : Number.NaN;
+      const baseInPerMillion = Number.isFinite(baseInPerToken)
+        ? Number((baseInPerToken * 1_000_000).toFixed(6))
+        : inputTiers?.[0]?.costPerMillionUsd;
+      const baseOutPerMillion = Number.isFinite(baseOutPerToken)
+        ? Number((baseOutPerToken * 1_000_000).toFixed(6))
+        : outputTiers?.[0]?.costPerMillionUsd;
+
+      if (
+        baseInPerMillion !== undefined &&
+        Number.isFinite(baseInPerMillion) &&
+        baseOutPerMillion !== undefined &&
+        Number.isFinite(baseOutPerMillion)
+      ) {
+        // Conservative worst-case ceiling across all tiers so --max-cost never undercounts
+        inputPerMillionUsd = maxTierRate(baseInPerMillion, inputTiers);
+        outputPerMillionUsd = maxTierRate(baseOutPerMillion, outputTiers);
         pricingMap[key] = {
           inputPerMillionUsd,
           outputPerMillionUsd,
           ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
           ...(tags !== undefined ? { tags } : {}),
+          ...(inputTiers !== undefined ? { inputTiers } : {}),
+          ...(outputTiers !== undefined ? { outputTiers } : {}),
         };
       }
     }
@@ -423,11 +514,14 @@ export async function fetchGatewayCatalogCached(
       ...(outputPerMillionUsd !== undefined ? { outputPerMillionUsd } : {}),
       ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
       ...(tags !== undefined ? { tags } : {}),
+      ...(inputTiers !== undefined ? { inputTiers } : {}),
+      ...(outputTiers !== undefined ? { outputTiers } : {}),
     };
   }
 
   cachedGatewayPricing = pricingMap;
   cachedGatewayCatalog = catalogMap;
+  cachedGatewayFetchedAtMs = nowMs;
   return { pricing: pricingMap, catalog: catalogMap };
 }
 
@@ -436,6 +530,8 @@ export async function fetchGatewayPricingCached(
   deps?: {
     fetchMetadata?: () => Promise<RawGatewayMetadataResponse>;
     fetchImpl?: typeof fetch;
+    nowMs?: number | undefined;
+    ttlMs?: number | undefined;
   },
 ): Promise<Record<string, ModelPricingEntry>> {
   const { pricing } = await fetchGatewayCatalogCached(gatewayApiKey, deps);
@@ -594,9 +690,18 @@ export function computeActualCost(
       return null;
     }
     hasAnyUsage = true;
+    const inRate = resolveRateForTokenCount(
+      found.entry.inputPerMillionUsd,
+      found.entry.inputTiers,
+      usage.inputTokens,
+    );
+    const outRate = resolveRateForTokenCount(
+      found.entry.outputPerMillionUsd,
+      found.entry.outputTiers,
+      usage.inputTokens,
+    );
     totalUsd +=
-      (usage.inputTokens / 1_000_000) * found.entry.inputPerMillionUsd +
-      (usage.outputTokens / 1_000_000) * found.entry.outputPerMillionUsd;
+      (usage.inputTokens / 1_000_000) * inRate + (usage.outputTokens / 1_000_000) * outRate;
   }
 
   return hasAnyUsage ? Number(totalUsd.toFixed(6)) : null;

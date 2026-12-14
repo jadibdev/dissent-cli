@@ -18,14 +18,20 @@ import {
 import {
   buildCheckBaseEnv,
   createPipelineRuntime,
+  emitJsonEnvelope,
   toCheckSummaryEntries,
+  writeAtomicUtf8,
   type AdjudicateOptions,
   type AskOptions,
+  type CliEnvelope,
   type CommonHandlerDeps,
   type HandlerResult,
   type PipelineMode,
+  type PipelinePolicy,
+  type PipelineRuntime,
   type ReviewOptions,
 } from "./pipeline/types.js";
+import { buildErrorEnvelope } from "./errors.js";
 import { resolvePolicy } from "./pipeline/policy.js";
 import { resolveInput } from "./pipeline/input.js";
 import { resolveSchemaPresetForAdjudication, resolveSchemaPreset } from "./pipeline/schema.js";
@@ -36,7 +42,13 @@ import { dispatch, executeNamedChecks } from "./pipeline/dispatch.js";
 import { analyze } from "./pipeline/analyze.js";
 import { runAdjudicationStage } from "./pipeline/adjudicate.js";
 import { formatChecksSection, serialize } from "./pipeline/serialize.js";
-import { computePoolBudgets, type PoolBudgets } from "./pricing.js";
+import {
+  computePoolBudgets,
+  fetchGatewayCatalogCached,
+  type GatewayCatalogEntry,
+  type ModelPricingEntry,
+  type PoolBudgets,
+} from "./pricing.js";
 
 export type {
   CommonHandlerDeps,
@@ -75,19 +87,23 @@ export {
   serialize,
 };
 
-export async function runPipeline(
+async function executePipelineStages(
   mode: PipelineMode,
   options: ReviewOptions | AskOptions | AdjudicateOptions,
-  deps: CommonHandlerDeps = {},
+  policy: PipelinePolicy,
+  runtime: PipelineRuntime,
 ): Promise<HandlerResult> {
-  const runtime = createPipelineRuntime(deps, { gating: mode !== "ask" });
-  const policyRes = resolvePolicy(mode, options, runtime);
-  if (!policyRes.ok) return policyRes.failure;
-  const policy = policyRes.value;
-
+  const deps = runtime.deps;
   let inputRes: Awaited<ReturnType<typeof resolveInput>>;
   let schemaRes: ReturnType<typeof resolveSchemaPreset>;
   let routesRes: ReturnType<typeof resolveRoutes>;
+  let prefetchedMetadata:
+    | {
+        livePricing?: Record<string, ModelPricingEntry> | undefined;
+        liveCatalog?: Record<string, GatewayCatalogEntry> | undefined;
+        metadataAttempted: boolean;
+      }
+    | undefined;
 
   if (mode === "adjudicate") {
     inputRes = await resolveInput(mode, options, policy, runtime);
@@ -116,6 +132,40 @@ export async function runPipeline(
     routesRes = resolveRoutes(mode, options, runtime);
     if (!routesRes.ok) return routesRes.failure;
 
+    const activeRoutes =
+      routesRes.value.effectiveRoutes.length > 0
+        ? routesRes.value.effectiveRoutes
+        : routesRes.value.parsedRoutes;
+    const hasGatewayRoutes = activeRoutes.some((r) => r.scheme === "gateway");
+    const gwKey =
+      (deps.env ?? process.env)["AI_GATEWAY_API_KEY"] ?? process.env["AI_GATEWAY_API_KEY"];
+    const hasTestMocks = Boolean(deps.customCorroborate || deps.modelResolverDeps?.customLoader);
+    const shouldFetchMetadata =
+      Boolean(deps.fetchGatewayMetadata) ||
+      policy.fetchPricing ||
+      (!policy.dryRun && !hasTestMocks && hasGatewayRoutes && Boolean(gwKey));
+
+    if (shouldFetchMetadata) {
+      try {
+        const fetched = await fetchGatewayCatalogCached(
+          gwKey,
+          deps.fetchGatewayMetadata ? { fetchMetadata: deps.fetchGatewayMetadata } : undefined,
+        );
+        prefetchedMetadata = {
+          livePricing: fetched.pricing,
+          liveCatalog: fetched.catalog,
+          metadataAttempted: true,
+        };
+      } catch (err) {
+        prefetchedMetadata = { metadataAttempted: true };
+        if (policy.fetchPricing && !policy.quiet) {
+          runtime.writeErr(
+            `[pricing] Warning: Failed to fetch live gateway pricing/metadata (${err instanceof Error ? err.message : String(err)}); falling back to offline pricing table.\n`,
+          );
+        }
+      }
+    }
+
     const instructionsBytes = schemaRes.value.resolvedPreset?.instructions
       ? Buffer.byteLength(schemaRes.value.resolvedPreset.instructions, "utf8")
       : 0;
@@ -124,6 +174,7 @@ export async function runPipeline(
       instructionsBytes,
       normalizedSchemaBytes: schemaRes.value.normalizedSchemaBytes,
       maxOutputTokens: policy.maxOutputTokens,
+      livePricing: prefetchedMetadata?.liveCatalog ?? prefetchedMetadata?.livePricing,
     });
 
     inputRes = await resolveInput(mode, options, policy, runtime, poolBudgets);
@@ -139,6 +190,7 @@ export async function runPipeline(
     promptState,
     policy,
     runtime,
+    prefetchedMetadata,
   );
   if (!budgetRes.ok) return budgetRes.failure;
   if (budgetRes.value.shortCircuit) return budgetRes.value.shortCircuit;
@@ -164,6 +216,7 @@ export async function runPipeline(
       strictAuthorMatch,
       gateQuorum: policy.gateQuorum,
       maxOutputTokens: policy.maxOutputTokens,
+      quiet: policy.quiet,
     },
     runtime,
   );
@@ -188,6 +241,57 @@ export async function runPipeline(
     budgetRes.value,
     routesRes.value,
   );
+}
+
+export async function runPipeline(
+  mode: PipelineMode,
+  options: ReviewOptions | AskOptions | AdjudicateOptions,
+  deps: CommonHandlerDeps = {},
+): Promise<HandlerResult> {
+  const runtime = createPipelineRuntime(deps, { gating: mode !== "ask" });
+  const policyRes = resolvePolicy(mode, options, runtime);
+  if (!policyRes.ok) return policyRes.failure;
+  const policy = policyRes.value;
+
+  const bufferedOut: string[] = [];
+  const rawWriteOut = runtime.writeOut;
+  if (policy.output) {
+    runtime.writeOut = (msg: string) => {
+      bufferedOut.push(msg);
+    };
+  }
+
+  const result = await executePipelineStages(mode, options, policy, runtime);
+
+  if (policy.output && bufferedOut.length > 0) {
+    const content = bufferedOut.join("");
+    try {
+      writeAtomicUtf8(policy.output, content);
+      if (!policy.quiet) {
+        runtime.writeErr(
+          `[output] Wrote ${Buffer.byteLength(content, "utf8")} bytes (UTF-8) to ${policy.output}\n`,
+        );
+      }
+    } catch (err) {
+      const errMsg = `Failed to write --output file '${policy.output}': ${err instanceof Error ? err.message : String(err)}`;
+      runtime.writeErr(`Error: ${errMsg}\n`);
+      runtime.writeOut = rawWriteOut;
+      if (runtime.format === "json") {
+        const envelope = buildErrorEnvelope({
+          exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          gating: runtime.gating,
+          code: "invalid-argument",
+          message: errMsg,
+          configOverrides: runtime.configOverrides,
+        }) as unknown as CliEnvelope;
+        const rendered = emitJsonEnvelope(runtime, envelope);
+        return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: rendered, envelope };
+      }
+      return { exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR, output: errMsg };
+    }
+  }
+
+  return result;
 }
 
 export interface StoredRunDiffOptions {

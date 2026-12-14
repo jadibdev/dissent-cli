@@ -5,7 +5,13 @@ import type { LoadedDiffResult, LoadedContextResult, OmittedFileEntry } from "..
 import type { ResolvedPreset, PresetGateRule } from "../presets.js";
 import type { LoadedSchemaResult, SchemaPreflightResult } from "../schema-loader.js";
 import type { ModelResolverDeps, ParsedWitnessRoute } from "../models.js";
-import type { CostEstimate, ModelPricingEntry, PoolBudgets } from "../pricing.js";
+import type {
+  CostEstimate,
+  GatewayCatalogEntry,
+  ModelPricingEntry,
+  PoolBudgets,
+  RawGatewayMetadataResponse,
+} from "../pricing.js";
 import type { CheckRunResult } from "../check-runner.js";
 import type { NamedCheckSpec } from "../auto-check.js";
 import type { ConsistencyWarning } from "../consistency.js";
@@ -20,6 +26,7 @@ export interface CommonHandlerDeps {
   stderr?: ((msg: string) => void) | undefined;
   modelResolverDeps?: ModelResolverDeps | undefined;
   customCorroborate?: typeof corroborate | undefined;
+  fetchGatewayMetadata?: (() => Promise<RawGatewayMetadataResponse>) | undefined;
   onJsonEmitted?: (() => void) | undefined;
 }
 
@@ -72,6 +79,8 @@ export interface ReviewOptions {
   maxOutputTokens?: number | undefined;
   maxInputTokens?: number | undefined;
   maxCost?: number | undefined;
+  fetchPricing?: boolean | undefined;
+  output?: string | undefined;
   dryRun?: boolean | undefined;
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
@@ -103,6 +112,8 @@ export interface AskOptions {
   maxOutputTokens?: number | undefined;
   maxInputTokens?: number | undefined;
   maxCost?: number | undefined;
+  fetchPricing?: boolean | undefined;
+  output?: string | undefined;
   dryRun?: boolean | undefined;
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
@@ -132,6 +143,7 @@ export interface AdjudicateOptions {
   requireOfflineReceipt?: boolean | undefined;
   escalateOnReview?: boolean | undefined;
   format?: "text" | "json" | undefined;
+  output?: string | undefined;
   noEpistemicExit?: boolean | undefined;
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
@@ -149,6 +161,7 @@ export interface TruncatedWitnessInfo {
   reasoningTokens?: number | undefined;
   outputTokens?: number | undefined;
   maxOutputTokens: number;
+  message?: string | undefined;
 }
 
 export interface CheckSummaryEntry {
@@ -224,6 +237,8 @@ export interface CliEnvelope {
   authorExclusionMatched?: boolean | undefined;
   consistencyWarnings?: ConsistencyWarning[] | undefined;
   truncatedWitnesses?: TruncatedWitnessInfo[] | undefined;
+  capabilityWarnings?: string[] | undefined;
+  hints?: string[] | undefined;
   promptInjectionSuspected?: string[] | undefined;
   checks?: CheckSummaryEntry[] | undefined;
   configOverrides?: string[] | undefined;
@@ -275,12 +290,15 @@ export interface PipelinePolicy {
   maxRetries: number;
   maxConcurrency: number;
   maxOutputTokens: number;
+  maxOutputTokensExplicit?: boolean | undefined;
   maxInputTokens: number | undefined;
   maxCost: number | undefined;
   escalateOnReview: boolean;
   quiet: boolean;
   allowTruncate: boolean;
   dryRun: boolean;
+  fetchPricing?: boolean | undefined;
+  output?: string | undefined;
   worktree: boolean;
   saveLedger: string | undefined;
   requireOfflineReceipt: boolean;
@@ -362,6 +380,8 @@ export interface BudgetState {
   coverage?: SchemaPreflightResult | undefined;
   estimate?: CostEstimate | undefined;
   livePricing?: Record<string, ModelPricingEntry> | undefined;
+  liveCatalog?: Record<string, GatewayCatalogEntry> | undefined;
+  capabilityWarnings?: string[] | undefined;
 }
 
 export interface PromptState {
@@ -381,6 +401,7 @@ export interface AnalyzeState {
   disqualifiedWitnesses: string[];
   consistencyWarnings: ConsistencyWarning[];
   truncatedWitnesses: TruncatedWitnessInfo[];
+  providerHints?: string[] | undefined;
   promptInjectionSuspected: string[];
   contextInsufficientQuorum: boolean;
   unanimousContextInsufficient: boolean;
@@ -447,11 +468,11 @@ export function createPipelineRuntime(
   };
 }
 
-export function writeAtomicJson(targetPath: string, payload: unknown): void {
+export function writeAtomicUtf8(targetPath: string, content: string): void {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+    fs.writeFileSync(tmpPath, content, "utf8");
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -463,6 +484,10 @@ export function writeAtomicJson(targetPath: string, payload: unknown): void {
     }
     throw err;
   }
+}
+
+export function writeAtomicJson(targetPath: string, payload: unknown): void {
+  writeAtomicUtf8(targetPath, JSON.stringify(payload, null, 2));
 }
 
 export function buildCheckBaseEnv(depsEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {

@@ -19,7 +19,36 @@ import {
   type ReviewCoverage,
   type RoutesState,
   type SchemaPresetState,
+  type TruncatedWitnessInfo,
 } from "./types.js";
+
+export function formatTruncationWarningsSection(
+  truncatedWitnesses: TruncatedWitnessInfo[],
+): string {
+  if (truncatedWitnesses.length === 0) return "";
+  const lines = ["\n\n## Output Truncation Warnings (finishReason: length)"];
+  for (const tw of truncatedWitnesses) {
+    if (tw.message) {
+      lines.push(`- [${tw.label}] ${tw.message}`);
+    } else {
+      const details: string[] = [];
+      if (tw.outputTokens !== undefined) details.push(`outputTokens: ${tw.outputTokens}`);
+      details.push(
+        `reasoningTokens: ${tw.reasoningTokens !== undefined ? tw.reasoningTokens : "n/a"}`,
+      );
+      details.push(`maxOutputTokens: ${tw.maxOutputTokens}`);
+      lines.push(
+        `- [${tw.label}] Output token budget exhausted (${details.join(", ")}) before completing schema JSON; retry with a higher --max-output-tokens.`,
+      );
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+export function formatProviderHintsSection(providerHints: string[] | undefined): string {
+  if (!providerHints || providerHints.length === 0) return "";
+  return "\n\n## Provider Access Hints\n" + providerHints.map((h) => `- ${h}`).join("\n") + "\n";
+}
 
 export function formatChecksSection(checks: CheckSummaryEntry[] | undefined): string {
   if (!checks || checks.length === 0) return "";
@@ -152,6 +181,12 @@ export function serialize(
       authorExclusionMatched: analyzeState.authorExclusionMatched,
       consistencyWarnings: analyzeState.consistencyWarnings,
       truncatedWitnesses: analyzeState.truncatedWitnesses,
+      ...(budgetState.capabilityWarnings && budgetState.capabilityWarnings.length > 0
+        ? { capabilityWarnings: budgetState.capabilityWarnings }
+        : {}),
+      ...(analyzeState.providerHints && analyzeState.providerHints.length > 0
+        ? { hints: analyzeState.providerHints }
+        : {}),
       promptInjectionSuspected: analyzeState.promptInjectionSuspected,
       ...(checksSummary ? { checks: checksSummary } : {}),
       configOverrides: policy.configOverrides,
@@ -160,11 +195,19 @@ export function serialize(
       adjudication: adjudicationResult,
     };
 
+    const diagnosticsSuffix =
+      formatTruncationWarningsSection(analyzeState.truncatedWitnesses) +
+      formatProviderHintsSection(analyzeState.providerHints);
+
     let rendered = "";
     if (policy.format === "json") {
       envelope.rendered =
         partialHeader +
-        formatLedger(ledger, adjudicationResult ? { adjudication: adjudicationResult } : undefined);
+        formatLedger(
+          ledger,
+          adjudicationResult ? { adjudication: adjudicationResult } : undefined,
+        ) +
+        diagnosticsSuffix;
       rendered = emitJsonEnvelope(runtime, envelope);
     } else {
       rendered =
@@ -176,16 +219,8 @@ export function serialize(
       if (gateEnvelope?.disqualifiedWitnesses && gateEnvelope.disqualifiedWitnesses.length > 0) {
         rendered += `\n\n## Inconsistent Witnesses (excluded from clearing quorum; blocking votes preserved): ${gateEnvelope.disqualifiedWitnesses.join(", ")}\n`;
       }
-      if (analyzeState.truncatedWitnesses.length > 0) {
-        rendered += "\n\n## Output Truncation Warnings (finishReason: length)\n";
-        for (const tw of analyzeState.truncatedWitnesses) {
-          const details: string[] = [];
-          if (tw.outputTokens !== undefined) details.push(`output: ${tw.outputTokens}`);
-          if (tw.reasoningTokens !== undefined) details.push(`reasoning: ${tw.reasoningTokens}`);
-          details.push(`limit: ${tw.maxOutputTokens}`);
-          rendered += `- [${tw.label}] Witness ran out of output tokens (${details.join(", ")}). Retry with a higher --max-output-tokens.\n`;
-        }
-      }
+      rendered += formatTruncationWarningsSection(analyzeState.truncatedWitnesses);
+      rendered += formatProviderHintsSection(analyzeState.providerHints);
       if (analyzeState.promptInjectionSuspected.length > 0) {
         rendered += `\n\n## Warning: Prompt injection suspected by witness(es): ${analyzeState.promptInjectionSuspected.join(", ")}\n`;
       }
@@ -239,16 +274,28 @@ export function serialize(
       contextBytes: input.contextRes.contextBytes,
       blockedFiles: input.contextRes.blockedFiles,
       omittedFiles: input.contextRes.omittedFiles,
+      ...(analyzeState.truncatedWitnesses.length > 0
+        ? { truncatedWitnesses: analyzeState.truncatedWitnesses }
+        : {}),
+      ...(budgetState.capabilityWarnings && budgetState.capabilityWarnings.length > 0
+        ? { capabilityWarnings: budgetState.capabilityWarnings }
+        : {}),
+      ...(analyzeState.providerHints && analyzeState.providerHints.length > 0
+        ? { hints: analyzeState.providerHints }
+        : {}),
       usage: ledger.usage as Record<string, unknown>,
       ledger,
     };
 
+    const askDiagnosticsSuffix =
+      formatTruncationWarningsSection(analyzeState.truncatedWitnesses) +
+      formatProviderHintsSection(analyzeState.providerHints);
     let rendered = "";
     if (policy.format === "json") {
-      envelope.rendered = formatLedger(ledger);
+      envelope.rendered = formatLedger(ledger) + askDiagnosticsSuffix;
       rendered = emitJsonEnvelope(runtime, envelope);
     } else {
-      rendered = formatLedger(ledger);
+      rendered = formatLedger(ledger) + askDiagnosticsSuffix;
       runtime.writeOut(rendered + "\n");
     }
 

@@ -19,7 +19,7 @@ import {
 import { createIsolatedWorktree, type WorktreeSession } from "../worktree.js";
 import { createCheckEvidence, loadEvidenceFile } from "../evidence-loader.js";
 import { resolveRunOutcome, EXIT_CODES } from "../exit-codes.js";
-import type { CliErrorCode } from "../errors.js";
+import { extractHttpStatusCode, formatHttpStatusHint, type CliErrorCode } from "../errors.js";
 import {
   buildCheckBaseEnv,
   emitJsonEnvelope,
@@ -519,9 +519,14 @@ export async function dispatch(
     const exitCode = DissentArgumentError.isInstance(err)
       ? EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR
       : EXIT_CODES.ALL_PROVIDERS_FAILED;
+    const statusHint = formatHttpStatusHint(extractHttpStatusCode(err));
+    const errText = err instanceof Error ? err.message : String(err);
+    const fullErrMsg = statusHint
+      ? `Corroborate execution failed: ${errText}\n${statusHint}\n`
+      : `Corroborate execution failed: ${errText}\n`;
     return fail(
       runtime,
-      `Corroborate execution failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      fullErrMsg,
       "Corroborate failed",
       exitCode,
       DissentArgumentError.isInstance(err) ? "invalid-argument" : "corroborate-failed",

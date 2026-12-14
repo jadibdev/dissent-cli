@@ -104,6 +104,7 @@ const VALUE_OPTIONS = new Set([
   "--option",
   "--author-model",
   "--format",
+  "--output",
   "--fail-on",
   "--max-diff-bytes",
   "--max-context-bytes",
@@ -138,4 +139,66 @@ export function detectCommandGatingFromArgv(argv: string[]): boolean {
     return !NON_GATING_COMMANDS.has(arg);
   }
   return true;
+}
+
+export function extractHttpStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const rec = err as { statusCode?: unknown; name?: unknown; cause?: unknown; message?: unknown };
+  if (typeof rec.statusCode === "number" && Number.isFinite(rec.statusCode)) {
+    return rec.statusCode;
+  }
+  if (rec.cause && typeof rec.cause === "object") {
+    const causeRec = rec.cause as { statusCode?: unknown };
+    if (typeof causeRec.statusCode === "number" && Number.isFinite(causeRec.statusCode)) {
+      return causeRec.statusCode;
+    }
+  }
+  if (typeof rec.message === "string") {
+    const match = rec.message.match(/\b(?:HTTP|status(?:\s*code)?)[:\s]+(401|403)\b/i);
+    if (match?.[1]) {
+      return Number.parseInt(match[1], 10);
+    }
+  }
+  if (rec.name === "GatewayForbiddenError") return 403;
+  if (rec.name === "GatewayAuthenticationError") return 401;
+  return undefined;
+}
+
+export function formatHttpStatusHint(
+  statusCode: number | undefined,
+  witnessLabels?: string[],
+): string | undefined {
+  const scope =
+    witnessLabels && witnessLabels.length > 0 ? `Witness(es) [${witnessLabels.join(", ")}] ` : "";
+  if (statusCode === 403) {
+    return `Hint (HTTP 403, fatal): ${scope}returned HTTP 403 — paid credit, billing setup, or model-tier entitlement is required on your gateway/provider account (unlike HTTP 401 authentication errors).`;
+  }
+  if (statusCode === 401) {
+    return `Hint (HTTP 401, fatal): ${scope}returned HTTP 401 — authentication failed; check AI_GATEWAY_API_KEY or your direct provider API key.`;
+  }
+  return undefined;
+}
+
+export function extractProviderStatusHints(witnesses: Record<string, unknown>): string[] {
+  const labels403: string[] = [];
+  const labels401: string[] = [];
+
+  for (const [label, record] of Object.entries(witnesses)) {
+    if (!record || typeof record !== "object") continue;
+    const rec = record as { status?: unknown; error?: unknown };
+    if (rec.status !== "failed" || !rec.error) continue;
+    const statusCode = extractHttpStatusCode(rec.error);
+    if (statusCode === 403) {
+      labels403.push(label);
+    } else if (statusCode === 401) {
+      labels401.push(label);
+    }
+  }
+
+  const hints: string[] = [];
+  const hint403 = labels403.length > 0 ? formatHttpStatusHint(403, labels403) : undefined;
+  const hint401 = labels401.length > 0 ? formatHttpStatusHint(401, labels401) : undefined;
+  if (hint403) hints.push(hint403);
+  if (hint401) hints.push(hint401);
+  return hints;
 }

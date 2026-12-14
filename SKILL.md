@@ -62,8 +62,12 @@ dissent-cli review --allow-truncate --format json
 # Disable git rename detection / pure-rename context skipping
 dissent-cli review --no-noise-reduction
 
-# Preview plan, pool limits, and witness routes with zero network calls
+# Preview plan, pool limits, and witness routes with zero network calls (or --fetch-pricing for live $0 catalog pricing)
 dissent-cli review --dry-run
+dissent-cli review --dry-run --fetch-pricing --max-cost 0.50
+
+# Write clean UTF-8 output (safe on Windows PowerShell 5.1)
+dissent-cli review --format json --output review.json
 ```
 
 ### 2. Standalone Adjudication

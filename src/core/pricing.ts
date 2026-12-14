@@ -12,11 +12,39 @@ export const SOFT_SINGLE_PROMPT_CAP_BYTES = 300_000;
 const STALE_DAYS = 60;
 const MS_PER_DAY = 86_400_000;
 
+export const GATEWAY_MODELS_ENDPOINT = "https://ai-gateway.vercel.sh/v1/models";
+
 export interface ModelPricingEntry {
   inputPerMillionUsd: number;
   outputPerMillionUsd: number;
   contextWindowTokens?: number | undefined;
+  tags?: string[] | undefined;
 }
+
+export interface GatewayCatalogEntry {
+  id: string;
+  inputPerMillionUsd?: number | undefined;
+  outputPerMillionUsd?: number | undefined;
+  contextWindowTokens?: number | undefined;
+  tags?: string[] | undefined;
+}
+
+export interface RawGatewayModelItem {
+  id: string;
+  pricing?: {
+    input?: string | number | undefined;
+    output?: string | number | undefined;
+    inputTokens?: string | number | undefined;
+    outputTokens?: string | number | undefined;
+  } | null;
+  contextWindow?: number | string | undefined;
+  context_window?: number | string | undefined;
+  tags?: unknown;
+}
+
+export type RawGatewayMetadataResponse =
+  | GatewayMetadataResult
+  | { models?: RawGatewayModelItem[]; data?: RawGatewayModelItem[] };
 
 /**
  * Offline conservative reference pricing (USD per 1M tokens) and context window sizes
@@ -126,9 +154,11 @@ export const OFFLINE_MODEL_PRICING: Record<
 };
 
 let cachedGatewayPricing: Record<string, ModelPricingEntry> | null = null;
+let cachedGatewayCatalog: Record<string, GatewayCatalogEntry> | null = null;
 
 export function clearGatewayPricingCache(): void {
   cachedGatewayPricing = null;
+  cachedGatewayCatalog = null;
 }
 
 export function isPricingTableStale(now: Date = new Date(), maxAgeDays = STALE_DAYS): boolean {
@@ -166,7 +196,7 @@ function formatDisplayRoute(route: string): string {
 
 export function lookupModelContextWindow(
   route: string,
-  livePricing?: Record<string, ModelPricingEntry>,
+  livePricing?: Record<string, ModelPricingEntry | GatewayCatalogEntry>,
 ): number | undefined {
   const key = normalizeModelLookupKey(route);
   const liveCtx = livePricing?.[key]?.contextWindowTokens;
@@ -206,7 +236,7 @@ export function computePoolBudgets(params: {
   instructionsBytes: number;
   normalizedSchemaBytes: number;
   maxOutputTokens: number;
-  livePricing?: Record<string, ModelPricingEntry> | undefined;
+  livePricing?: Record<string, ModelPricingEntry | GatewayCatalogEntry> | undefined;
 }): PoolBudgets {
   const instructionsTokens = Math.ceil(Math.max(0, params.instructionsBytes) / 3);
   const schemaTokens = Math.ceil(Math.max(0, params.normalizedSchemaBytes) / 3);
@@ -296,43 +326,190 @@ export function lookupModelPricing(
   return undefined;
 }
 
-export async function fetchGatewayPricingCached(
+function extractRawGatewayModels(meta: RawGatewayMetadataResponse): RawGatewayModelItem[] {
+  if ("data" in meta && Array.isArray(meta.data)) {
+    return meta.data;
+  }
+  if ("models" in meta && Array.isArray(meta.models)) {
+    return meta.models as RawGatewayModelItem[];
+  }
+  return [];
+}
+
+/**
+ * Fetches and caches Vercel AI Gateway model metadata (pricing, context windows, capability tags).
+ * Uses the public unauthenticated `/v1/models` catalog endpoint first ($0.00 spend, preserves `tags`
+ * and `context_window`), falling back to `provider.getAvailableModels()` when an API key is present.
+ */
+export async function fetchGatewayCatalogCached(
   gatewayApiKey?: string,
-  deps?: { fetchMetadata?: () => Promise<GatewayMetadataResult> },
-): Promise<Record<string, ModelPricingEntry>> {
-  if (cachedGatewayPricing) {
-    return cachedGatewayPricing;
+  deps?: {
+    fetchMetadata?: () => Promise<RawGatewayMetadataResponse>;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<{
+  pricing: Record<string, ModelPricingEntry>;
+  catalog: Record<string, GatewayCatalogEntry>;
+}> {
+  if (cachedGatewayPricing && cachedGatewayCatalog) {
+    return { pricing: cachedGatewayPricing, catalog: cachedGatewayCatalog };
   }
 
-  let meta: GatewayMetadataResult;
+  let meta: RawGatewayMetadataResponse;
   if (deps?.fetchMetadata) {
     meta = await deps.fetchMetadata();
   } else {
-    const provider = createGateway(gatewayApiKey ? { apiKey: gatewayApiKey } : {});
-    meta = await provider.getAvailableModels();
+    const fetchFn = deps?.fetchImpl ?? fetch;
+    let loaded: RawGatewayMetadataResponse | undefined;
+    try {
+      const resp = await fetchFn(GATEWAY_MODELS_ENDPOINT, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (resp.ok) {
+        loaded = (await resp.json()) as RawGatewayMetadataResponse;
+      }
+    } catch {
+      // Fallback below when gatewayApiKey is available
+    }
+    if (!loaded) {
+      if (!gatewayApiKey) {
+        throw new Error(`Failed to fetch gateway model metadata from ${GATEWAY_MODELS_ENDPOINT}.`);
+      }
+      const provider = createGateway({ apiKey: gatewayApiKey });
+      loaded = await provider.getAvailableModels();
+    }
+    meta = loaded;
   }
 
-  const map: Record<string, ModelPricingEntry> = {};
-  for (const model of meta.models) {
-    if (!model.pricing) continue;
-    const inPerToken = Number(model.pricing.input);
-    const outPerToken = Number(model.pricing.output);
-    if (!Number.isFinite(inPerToken) || !Number.isFinite(outPerToken)) continue;
-    const rawContextWindow = Number(
-      (model as { contextWindow?: unknown; context_window?: unknown }).contextWindow ??
-        (model as { context_window?: unknown }).context_window,
-    );
-    map[normalizeModelLookupKey(model.id)] = {
-      inputPerMillionUsd: Number((inPerToken * 1_000_000).toFixed(6)),
-      outputPerMillionUsd: Number((outPerToken * 1_000_000).toFixed(6)),
-      ...(Number.isFinite(rawContextWindow) && rawContextWindow > 0
-        ? { contextWindowTokens: rawContextWindow }
-        : {}),
+  const pricingMap: Record<string, ModelPricingEntry> = {};
+  const catalogMap: Record<string, GatewayCatalogEntry> = {};
+
+  for (const model of extractRawGatewayModels(meta)) {
+    if (!model || typeof model.id !== "string" || !model.id.trim()) continue;
+    const key = normalizeModelLookupKey(model.id);
+
+    const rawContextWindow = Number(model.contextWindow ?? model.context_window);
+    const contextWindowTokens =
+      Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : undefined;
+
+    const tags = Array.isArray(model.tags)
+      ? model.tags.filter((t): t is string => typeof t === "string")
+      : undefined;
+
+    let inputPerMillionUsd: number | undefined;
+    let outputPerMillionUsd: number | undefined;
+    if (model.pricing) {
+      const rawIn = model.pricing.input ?? model.pricing.inputTokens;
+      const rawOut = model.pricing.output ?? model.pricing.outputTokens;
+      const inPerToken = rawIn !== undefined ? Number(rawIn) : Number.NaN;
+      const outPerToken = rawOut !== undefined ? Number(rawOut) : Number.NaN;
+      if (Number.isFinite(inPerToken) && Number.isFinite(outPerToken)) {
+        inputPerMillionUsd = Number((inPerToken * 1_000_000).toFixed(6));
+        outputPerMillionUsd = Number((outPerToken * 1_000_000).toFixed(6));
+        pricingMap[key] = {
+          inputPerMillionUsd,
+          outputPerMillionUsd,
+          ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+          ...(tags !== undefined ? { tags } : {}),
+        };
+      }
+    }
+
+    catalogMap[key] = {
+      id: model.id,
+      ...(inputPerMillionUsd !== undefined ? { inputPerMillionUsd } : {}),
+      ...(outputPerMillionUsd !== undefined ? { outputPerMillionUsd } : {}),
+      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+      ...(tags !== undefined ? { tags } : {}),
     };
   }
 
-  cachedGatewayPricing = map;
-  return map;
+  cachedGatewayPricing = pricingMap;
+  cachedGatewayCatalog = catalogMap;
+  return { pricing: pricingMap, catalog: catalogMap };
+}
+
+export async function fetchGatewayPricingCached(
+  gatewayApiKey?: string,
+  deps?: {
+    fetchMetadata?: () => Promise<RawGatewayMetadataResponse>;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<Record<string, ModelPricingEntry>> {
+  const { pricing } = await fetchGatewayCatalogCached(gatewayApiKey, deps);
+  return pricing;
+}
+
+/**
+ * Returns true if the route is tagged `"reasoning"` in gateway metadata or matches known
+ * reasoning/thinking model families (so lowering `--max-output-tokens` below 8192 warns early).
+ */
+export function isReasoningModel(
+  route: string,
+  catalog?: Record<string, GatewayCatalogEntry>,
+): boolean {
+  const key = normalizeModelLookupKey(route);
+  const entry = catalog?.[key];
+  if (entry?.tags?.includes("reasoning")) {
+    return true;
+  }
+  const modelPart = key.includes("/") ? key.slice(key.indexOf("/") + 1) : key;
+  return (
+    /^o[134](-|$)/.test(modelPart) ||
+    /(?:^|[-_])(r1|reasoner|reasoning|thinking)(?:$|[-_])/.test(modelPart) ||
+    /^gemini-(?:2\.5|3|4)/.test(modelPart)
+  );
+}
+
+/**
+ * Evaluates model capability metadata and reasoning output-budget risks as non-fatal warnings.
+ * Missing `structured-output` tags and `direct:` routes never hard-fail pre-flight.
+ */
+export function evaluateModelCapabilityPreflight(params: {
+  routes: Array<{ scheme: "gateway" | "direct"; route: string; provider: string; modelId: string }>;
+  catalog?: Record<string, GatewayCatalogEntry> | undefined;
+  checkCapabilities: boolean;
+  maxOutputTokens: number;
+  maxOutputTokensExplicit: boolean;
+}): string[] {
+  const warnings: string[] = [];
+
+  if (params.checkCapabilities) {
+    for (const r of params.routes) {
+      if (r.scheme === "direct") {
+        warnings.push(
+          `[preflight] Warning: capability metadata unknown for direct route '${r.provider}/${r.modelId}' (no gateway tags); proceeding without structured-output guarantees.`,
+        );
+        continue;
+      }
+      if (!params.catalog) continue;
+      const entry = params.catalog[normalizeModelLookupKey(r.route)];
+      if (!entry || entry.tags === undefined) {
+        warnings.push(
+          `[preflight] Warning: gateway capability metadata unavailable for '${r.route}'; proceeding without structured-output guarantees.`,
+        );
+      } else if (!entry.tags.includes("structured-output")) {
+        warnings.push(
+          `[preflight] Warning: gateway metadata for '${r.route}' lacks 'structured-output' tag; schema adherence may vary.`,
+        );
+      }
+    }
+  }
+
+  if (params.maxOutputTokensExplicit && params.maxOutputTokens < DEFAULT_MAX_OUTPUT_TOKENS) {
+    const reasoningRoutes = params.routes
+      .filter((r) => isReasoningModel(r.route, params.catalog))
+      .map((r) => formatDisplayRoute(`${r.scheme}:${r.route}`));
+    if (reasoningRoutes.length > 0) {
+      warnings.push(
+        `[limits] Warning: --max-output-tokens (${params.maxOutputTokens}) is below ${DEFAULT_MAX_OUTPUT_TOKENS} for reasoning model(s): ${reasoningRoutes.join(", ")}. Reasoning tokens share this budget and may truncate JSON output (finishReason: length).`,
+      );
+    }
+  }
+
+  return warnings;
 }
 
 export interface CostEstimate {

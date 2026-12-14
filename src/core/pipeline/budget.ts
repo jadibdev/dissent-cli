@@ -2,9 +2,11 @@ import { preflightSchemaAndPlan, type SchemaPreflightResult } from "../schema-lo
 import { getRouteKeyPresence } from "../models.js";
 import {
   estimateInputTokensPerWitness,
-  fetchGatewayPricingCached,
+  evaluateModelCapabilityPreflight,
+  fetchGatewayCatalogCached,
   estimateRunCost,
   PRICING_TABLE_DATE,
+  type GatewayCatalogEntry,
   type ModelPricingEntry,
 } from "../pricing.js";
 import { EXIT_CODES } from "../exit-codes.js";
@@ -27,6 +29,11 @@ export async function preflightBudget(
   promptState: PromptState,
   policy: PipelinePolicy,
   runtime: PipelineRuntime,
+  prefetchedMetadata?: {
+    livePricing?: Record<string, ModelPricingEntry> | undefined;
+    liveCatalog?: Record<string, GatewayCatalogEntry> | undefined;
+    metadataAttempted?: boolean | undefined;
+  },
 ): Promise<StageResult<BudgetState>> {
   if (input.kind === "adjudicate") {
     return { ok: true, value: {} };
@@ -89,33 +96,67 @@ export async function preflightBudget(
   const activeRoutes =
     routesState.effectiveRoutes.length > 0 ? routesState.effectiveRoutes : routesState.parsedRoutes;
   const routeStrings = activeRoutes.map((r) => `${r.scheme}:${r.route}`);
-  let livePricing: Record<string, ModelPricingEntry> | undefined;
+  let livePricing: Record<string, ModelPricingEntry> | undefined = prefetchedMetadata?.livePricing;
+  let liveCatalog: Record<string, GatewayCatalogEntry> | undefined =
+    prefetchedMetadata?.liveCatalog;
   let estimate = estimateRunCost({
     routes: routeStrings,
     estimatedInputTokensPerWitness: perWitnessInputTokens,
     maxOutputTokensPerWitness: policy.maxOutputTokens,
+    livePricing,
   });
 
-  if (
-    !policy.dryRun &&
-    policy.maxCost !== undefined &&
-    estimate.unknownModels.length > 0 &&
-    !runtime.deps.customCorroborate
-  ) {
+  const needsBestEffortFetch =
+    !prefetchedMetadata?.metadataAttempted &&
+    !liveCatalog &&
+    !livePricing &&
+    (Boolean(runtime.deps.fetchGatewayMetadata) ||
+      policy.fetchPricing ||
+      (!policy.dryRun &&
+        policy.maxCost !== undefined &&
+        estimate.unknownModels.length > 0 &&
+        !runtime.deps.customCorroborate &&
+        !runtime.deps.modelResolverDeps?.customLoader));
+
+  if (needsBestEffortFetch) {
     const gwKey =
       (runtime.deps.env ?? process.env)["AI_GATEWAY_API_KEY"] ?? process.env["AI_GATEWAY_API_KEY"];
-    if (gwKey) {
+    if (gwKey || policy.fetchPricing || runtime.deps.fetchGatewayMetadata) {
       try {
-        livePricing = await fetchGatewayPricingCached(gwKey);
+        const fetched = await fetchGatewayCatalogCached(
+          gwKey,
+          runtime.deps.fetchGatewayMetadata
+            ? { fetchMetadata: runtime.deps.fetchGatewayMetadata }
+            : undefined,
+        );
+        livePricing = fetched.pricing;
+        liveCatalog = fetched.catalog;
         estimate = estimateRunCost({
           routes: routeStrings,
           estimatedInputTokensPerWitness: perWitnessInputTokens,
           maxOutputTokensPerWitness: policy.maxOutputTokens,
           livePricing,
         });
-      } catch {
-        // Live gateway pricing fallback is best-effort; unknownModels still fails --max-cost cleanly below.
+      } catch (err) {
+        if (policy.fetchPricing && !policy.quiet) {
+          runtime.writeErr(
+            `[pricing] Warning: Failed to fetch live gateway pricing/metadata (${err instanceof Error ? err.message : String(err)}); falling back to offline pricing table.\n`,
+          );
+        }
       }
+    }
+  }
+
+  const capabilityWarnings = evaluateModelCapabilityPreflight({
+    routes: activeRoutes,
+    catalog: liveCatalog,
+    checkCapabilities: Boolean(liveCatalog) || !policy.dryRun || Boolean(policy.fetchPricing),
+    maxOutputTokens: policy.maxOutputTokens,
+    maxOutputTokensExplicit: Boolean(policy.maxOutputTokensExplicit),
+  });
+  if (!policy.quiet) {
+    for (const warning of capabilityWarnings) {
+      runtime.writeErr(`${warning}\n`);
     }
   }
 
@@ -203,6 +244,7 @@ export async function preflightBudget(
             estimate,
             strictCoverage: schemaState.strictCoverage,
             maxOutputTokens: policy.maxOutputTokens,
+            ...(capabilityWarnings.length > 0 ? { capabilityWarnings } : {}),
             wouldRunChecks: input.resolvedChecks,
             configOverrides: policy.configOverrides,
           }
@@ -238,6 +280,7 @@ export async function preflightBudget(
             estimate,
             strictCoverage: schemaState.strictCoverage,
             maxOutputTokens: policy.maxOutputTokens,
+            ...(capabilityWarnings.length > 0 ? { capabilityWarnings } : {}),
             wouldRunCmd: input.askOpts.cmd ?? null,
             configOverrides: policy.configOverrides,
           };
@@ -249,10 +292,21 @@ export async function preflightBudget(
         coverage,
         estimate,
         livePricing,
+        liveCatalog,
+        ...(capabilityWarnings.length > 0 ? { capabilityWarnings } : {}),
         shortCircuit: { exitCode: EXIT_CODES.CLEAN, output: rendered },
       },
     };
   }
 
-  return { ok: true, value: { coverage, estimate, livePricing } };
+  return {
+    ok: true,
+    value: {
+      coverage,
+      estimate,
+      livePricing,
+      liveCatalog,
+      ...(capabilityWarnings.length > 0 ? { capabilityWarnings } : {}),
+    },
+  };
 }

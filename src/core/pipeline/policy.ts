@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../pricing.js";
 import { EXIT_CODES } from "../exit-codes.js";
 import {
@@ -15,6 +17,40 @@ const VALID_FORMATS = new Set(["text", "json"]);
 const VALID_FAIL_ON = new Set(["clear", "warnings", "review-required"]);
 const VALID_CONTEXT_MODES = new Set(["changed-files", "diff-only"]);
 const VALID_GATE_QUORUMS = new Set(["any", "majority", "all"]);
+
+function validateOutputOption(
+  rawOutput: string | undefined,
+  runtime: PipelineRuntime,
+):
+  | { ok: true; value: string | undefined }
+  | { ok: false; failure: ReturnType<typeof fail>["failure"] } {
+  if (rawOutput === undefined) {
+    return { ok: true, value: undefined };
+  }
+  const trimmed = rawOutput.trim();
+  if (!trimmed) {
+    const res = fail(
+      runtime,
+      "Error: --output path must not be empty.\n",
+      "Invalid output path",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "invalid-argument",
+    );
+    return { ok: false, failure: res.failure };
+  }
+  const resolved = path.resolve(runtime.cwd, trimmed);
+  if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+    const res = fail(
+      runtime,
+      `Error: --output path '${resolved}' is a directory, expected a file path.\n`,
+      "Invalid output path",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "invalid-argument",
+    );
+    return { ok: false, failure: res.failure };
+  }
+  return { ok: true, value: resolved };
+}
 
 export function resolvePolicy(
   mode: PipelineMode,
@@ -81,6 +117,14 @@ export function resolvePolicy(
       );
     }
 
+    const outputCheck = validateOutputOption(rev.output, runtime);
+    if (!outputCheck.ok) return outputCheck;
+
+    const maxOutputTokens =
+      rev.maxOutputTokens ?? rev.repoConfig?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+    const maxOutputTokensExplicit =
+      rev.maxOutputTokens !== undefined || rev.repoConfig?.maxOutputTokens !== undefined;
+
     return {
       ok: true,
       value: {
@@ -96,14 +140,16 @@ export function resolvePolicy(
         timeoutMs: rev.timeout ?? rev.repoConfig?.timeout ?? 180_000,
         maxRetries: rev.maxRetries ?? rev.repoConfig?.maxRetries ?? 0,
         maxConcurrency: rev.maxConcurrency ?? rev.repoConfig?.maxConcurrency ?? 4,
-        maxOutputTokens:
-          rev.maxOutputTokens ?? rev.repoConfig?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        maxOutputTokens,
+        maxOutputTokensExplicit,
         maxInputTokens: rev.maxInputTokens,
         maxCost: rev.maxCost,
         escalateOnReview: true,
         quiet: Boolean(rev.quiet),
         allowTruncate: Boolean(rev.allowTruncate),
         dryRun: Boolean(rev.dryRun),
+        fetchPricing: Boolean(rev.fetchPricing),
+        output: outputCheck.value,
         worktree: Boolean(rev.worktree),
         saveLedger: rev.saveLedger,
         requireOfflineReceipt: false,
@@ -144,6 +190,14 @@ export function resolvePolicy(
       );
     }
 
+    const outputCheck = validateOutputOption(ask.output, runtime);
+    if (!outputCheck.ok) return outputCheck;
+
+    const maxOutputTokens =
+      ask.maxOutputTokens ?? ask.repoConfig?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+    const maxOutputTokensExplicit =
+      ask.maxOutputTokens !== undefined || ask.repoConfig?.maxOutputTokens !== undefined;
+
     return {
       ok: true,
       value: {
@@ -159,14 +213,16 @@ export function resolvePolicy(
         timeoutMs: ask.timeout ?? ask.repoConfig?.timeout ?? 180_000,
         maxRetries: ask.maxRetries ?? ask.repoConfig?.maxRetries ?? 0,
         maxConcurrency: ask.maxConcurrency ?? ask.repoConfig?.maxConcurrency ?? 4,
-        maxOutputTokens:
-          ask.maxOutputTokens ?? ask.repoConfig?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        maxOutputTokens,
+        maxOutputTokensExplicit,
         maxInputTokens: ask.maxInputTokens,
         maxCost: ask.maxCost,
         escalateOnReview: false,
         quiet: Boolean(ask.quiet),
         allowTruncate: false,
         dryRun: Boolean(ask.dryRun),
+        fetchPricing: Boolean(ask.fetchPricing),
+        output: outputCheck.value,
         worktree: false,
         saveLedger: undefined,
         requireOfflineReceipt: false,
@@ -196,6 +252,9 @@ export function resolvePolicy(
       "invalid-argument",
     );
   }
+  const outputCheck = validateOutputOption(adj.output, runtime);
+  if (!outputCheck.ok) return outputCheck;
+
   runtime.format = rawFormat as "text" | "json";
   runtime.gating = true;
   const adjConfigOverrides = adj.configOverrides ? [...adj.configOverrides] : undefined;
@@ -217,12 +276,15 @@ export function resolvePolicy(
       maxRetries: 0,
       maxConcurrency: 4,
       maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+      maxOutputTokensExplicit: false,
       maxInputTokens: undefined,
       maxCost: undefined,
       escalateOnReview: adj.escalateOnReview ?? true,
       quiet: Boolean(adj.quiet),
       allowTruncate: false,
       dryRun: false,
+      fetchPricing: false,
+      output: outputCheck.value,
       worktree: false,
       saveLedger: undefined,
       requireOfflineReceipt: Boolean(adj.requireOfflineReceipt),

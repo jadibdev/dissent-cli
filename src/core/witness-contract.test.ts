@@ -2,8 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { corroborate } from "dissent";
 import { MockLanguageModelV4 } from "ai/test";
-import { handleReview } from "./handlers.js";
+import { handleAsk, handleReview } from "./handlers.js";
 import { loadConfig } from "./config.js";
 import { loadAndNormalizeSchema } from "./schema-loader.js";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "./pricing.js";
@@ -262,6 +263,7 @@ describe("Offline fake-witness contract matrix (pool-agnostic, N = 2..16)", () =
   async function runContract(
     behaviors: WitnessBehavior[],
     extraOpts: Parameters<typeof handleReview>[0] = {},
+    extraDeps: { stderr?: (m: string) => void } = {},
   ) {
     const pool = buildPool(behaviors);
     return handleReview(
@@ -269,13 +271,13 @@ describe("Offline fake-witness contract matrix (pool-agnostic, N = 2..16)", () =
         patchFile: patchPath,
         models: pool.models,
         format: "json",
-        quiet: true,
+        quiet: extraDeps.stderr ? false : true,
         ...extraOpts,
       },
       {
         cwd: tmpDir,
         stdout: () => {},
-        stderr: () => {},
+        stderr: extraDeps.stderr ?? (() => {}),
         modelResolverDeps: { customLoader: pool.customLoader },
       },
     );
@@ -380,21 +382,128 @@ describe("Offline fake-witness contract matrix (pool-agnostic, N = 2..16)", () =
   });
 
   describe("Fix 2: Reasoning / output truncation (finishReason: length)", () => {
-    it("defaults maxOutputTokens to 8192 and surfaces truncatedWitnesses in JSON and text", async () => {
+    it("defaults maxOutputTokens to 8192 and surfaces output-budget exhaustion + reasoningTokens in JSON, text, stderr, and ask", async () => {
       expect(DEFAULT_MAX_OUTPUT_TOKENS).toBe(8192);
 
-      const res = await runContract(["truncates", "never-blocks", "never-blocks"], {
-        format: "text",
-      });
+      let reviewErr = "";
+      const res = await runContract(
+        ["truncates", "never-blocks", "never-blocks"],
+        { format: "text" },
+        { stderr: (m) => (reviewErr += m) },
+      );
       expect(res.envelope?.truncatedWitnesses).toEqual([
         expect.objectContaining({
           label: "w1",
+          outputTokens: 8190,
+          reasoningTokens: 8150,
           maxOutputTokens: 8192,
+          message: expect.stringContaining("reasoningTokens: 8150"),
         }),
       ]);
+      expect(res.envelope?.truncatedWitnesses?.[0]?.message).toContain(
+        "Output token budget exhausted",
+      );
       expect(res.output).toContain("Output Truncation Warnings (finishReason: length)");
+      expect(res.output).toContain("Output token budget exhausted");
+      expect(res.output).toContain("reasoningTokens: 8150");
       expect(res.output).toContain("--max-output-tokens");
+      expect(reviewErr).toContain("[truncated] [w1] Output token budget exhausted");
       expect((res.envelope?.ledger as any)?.quorum.answered).toBe(2);
+
+      // Non-gating `ask` also surfaces truncation diagnostics when a witness hits length
+      let askErr = "";
+      const askRes = await handleAsk(
+        {
+          question: "Check truncation reporting",
+          models: ["google/gemini-2.5-flash", "openai/gpt-4o-mini"],
+        },
+        {
+          cwd: tmpDir,
+          stdout: () => {},
+          stderr: (m) => (askErr += m),
+          env: { AI_GATEWAY_API_KEY: "test-key" },
+          customCorroborate: ((opts: any) => {
+            const w1 = makeStubModel(
+              {
+                label: "w1",
+                scheme: "gateway",
+                route: "google/gemini-2.5-flash",
+                provider: "google",
+                modelId: "gemini-2.5-flash",
+              },
+              "truncates",
+            );
+            const w2 = new MockLanguageModelV4({
+              provider: "openai",
+              modelId: "gpt-4o-mini",
+              doGenerate: (async () => ({
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      confidence: "high",
+                      contextSufficient: true,
+                      answer: "Looks fine.",
+                      caveatsAndAlternatives: "None",
+                    }),
+                  },
+                ],
+                finishReason: { unified: "stop", raw: "stop" },
+                warnings: [],
+                usage: {
+                  inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+                  outputTokens: { total: 20, text: 20, reasoning: 0 },
+                },
+                rawCall: { rawPrompt: null, rawSettings: {} },
+              })) as any,
+            });
+            return corroborate({ ...opts, witnesses: { w1, w2 } });
+          }) as any,
+        },
+      );
+      expect(askRes.exitCode).toBe(0);
+      expect(askRes.envelope?.truncatedWitnesses?.[0]?.reasoningTokens).toBe(8150);
+      expect(askRes.output).toContain("reasoningTokens: 8150");
+      expect(askErr).toContain("Output token budget exhausted");
+    });
+
+    it("warns when --max-output-tokens is explicitly set below 8192 on a reasoning model, and stays quiet for non-reasoning models", async () => {
+      let reasoningErr = "";
+      const reasoningDry = await handleReview(
+        {
+          patchFile: patchPath,
+          dryRun: true,
+          maxOutputTokens: 4096,
+          models: ["google/gemini-2.5-flash", "openai/gpt-4o-mini"],
+        },
+        {
+          cwd: tmpDir,
+          stdout: () => {},
+          stderr: (m) => (reasoningErr += m),
+        },
+      );
+      expect(reasoningDry.exitCode).toBe(0);
+      expect(reasoningErr).toContain(
+        "--max-output-tokens (4096) is below 8192 for reasoning model(s)",
+      );
+      expect(reasoningErr).toContain("google/gemini-2.5-flash");
+
+      let nonReasoningErr = "";
+      const nonReasoningDry = await handleReview(
+        {
+          patchFile: patchPath,
+          dryRun: true,
+          maxOutputTokens: 4096,
+          models: ["openai/gpt-4o-mini", "openai/gpt-4.1-mini"],
+        },
+        {
+          cwd: tmpDir,
+          stdout: () => {},
+          stderr: (m) => (nonReasoningErr += m),
+        },
+      );
+      expect(nonReasoningDry.exitCode).toBe(0);
+      expect(nonReasoningErr).not.toContain("is below 8192 for reasoning model");
     });
   });
 

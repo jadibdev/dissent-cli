@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { corroborate, type CorroborateOptions } from "dissent";
+import { GatewayAuthenticationError, GatewayForbiddenError } from "@ai-sdk/gateway";
 import { MockLanguageModelV4 } from "ai/test";
 import { jsonSchema } from "ai";
 import { z } from "zod";
@@ -15,9 +16,12 @@ import { resolvePreset } from "./core/presets.js";
 import {
   PRICING_TABLE_DATE,
   OFFLINE_MODEL_PRICING,
+  GATEWAY_CACHE_TTL_MS,
   isPricingTableStale,
   estimateInputTokensPerWitness,
   estimateRunCost,
+  computeActualCost,
+  fetchGatewayCatalogCached,
   fetchGatewayPricingCached,
   clearGatewayPricingCache,
 } from "./core/pricing.js";
@@ -786,6 +790,549 @@ describe("pricing, preflight, consistency, dry-run, and hardened MCP", () => {
       } finally {
         fs.rmSync(parent, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe("PR 1b: --output (UTF-8), --fetch-pricing, capability preflight, HTTP 403/401 hints", () => {
+    const CLEAN_REVIEW_OUTCOME = {
+      contextSufficient: true,
+      hasBlockingIssue: false,
+      weakensTests: false,
+      changesPublicApi: false,
+      securityConcern: false,
+      promptInjectionSuspected: false,
+      introducesRegressionRisk: "low",
+      missingTests: false,
+      affectedAreas: [],
+      summary: "Looks clean — verified café UTF-8 path ✓",
+      blockingIssues: "",
+    };
+
+    const CLEAN_ASK_OUTCOME = {
+      confidence: "high",
+      contextSufficient: true,
+      answer: "Use UTF-8 atomic writes ✓.",
+      caveatsAndAlternatives: "None",
+    };
+
+    function assertNoBomUtf8(filePath: string): string {
+      const buf = fs.readFileSync(filePath);
+      expect(buf.length).toBeGreaterThan(0);
+      // Reject UTF-16LE (FF FE), UTF-16BE (FE FF), and UTF-8 (EF BB BF) BOMs
+      expect(buf[0] === 0xff && buf[1] === 0xfe).toBe(false);
+      expect(buf[0] === 0xfe && buf[1] === 0xff).toBe(false);
+      expect(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf).toBe(false);
+      return buf.toString("utf8");
+    }
+
+    it("writes clean UTF-8 (no BOM) via --output across review, ask, and adjudicate and fails early on directory paths", async () => {
+      const dir = initGitRepoWithChange("dissent-pr1b-out-");
+      const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-pr1b-files-"));
+      try {
+        let modelCalled = false;
+        const customCorroborate = makeCustomCorroborate(
+          () => CLEAN_REVIEW_OUTCOME,
+          () => {
+            modelCalled = true;
+          },
+        );
+
+        // 1. Invalid --output paths (directory / empty) fail before LLM spend
+        let dirErr = "";
+        const dirCode = await main(["review", "--output", outDir], {
+          cwd: dir,
+          stderr: (m) => (dirErr += m),
+          customCorroborate,
+        });
+        expect(dirCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+        expect(dirErr).toMatch(/directory/i);
+        expect(modelCalled).toBe(false);
+
+        const emptyCode = await main(["ask", "hello", "--output", "   "], {
+          cwd: dir,
+          stderr: () => {},
+          customCorroborate,
+        });
+        expect(emptyCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+        expect(modelCalled).toBe(false);
+
+        // 2. review --format json --output <path>
+        const reviewJsonPath = path.join(outDir, "nested", "review.json");
+        let reviewOut = "";
+        let reviewErr = "";
+        const revCode = await main(
+          [
+            "review",
+            "--format",
+            "json",
+            "--output",
+            reviewJsonPath,
+            "--models",
+            "openai/gpt-4o-mini,google/gemini-2.5-flash",
+          ],
+          {
+            cwd: dir,
+            stdout: (m) => (reviewOut += m),
+            stderr: (m) => (reviewErr += m),
+            env: { AI_GATEWAY_API_KEY: "test-key" },
+            customCorroborate,
+          },
+        );
+        expect(revCode, reviewErr).toBe(EXIT_CODES.CLEAN);
+        expect(reviewOut).toBe("");
+        expect(reviewErr).toContain("[output]");
+        const revFileText = assertNoBomUtf8(reviewJsonPath);
+        const revEnv = JSON.parse(revFileText);
+        expect(revEnv.status).toBe("clear");
+        expect(revEnv.rendered).toContain("✓");
+
+        // 3. review text mode --output <path>
+        const reviewMdPath = path.join(outDir, "review.md");
+        const revTextCode = await main(
+          [
+            "review",
+            "--output",
+            reviewMdPath,
+            "--models",
+            "openai/gpt-4o-mini,google/gemini-2.5-flash",
+          ],
+          {
+            cwd: dir,
+            stdout: () => {},
+            stderr: () => {},
+            env: { AI_GATEWAY_API_KEY: "test-key" },
+            customCorroborate,
+          },
+        );
+        expect(revTextCode).toBe(EXIT_CODES.CLEAN);
+        const revMd = assertNoBomUtf8(reviewMdPath);
+        expect(revMd).toContain("Dissent Ledger");
+
+        // 4. ask --output <path> (text and json)
+        const askTxtPath = path.join(outDir, "ask.md");
+        let askStdout = "";
+        const askCode = await main(
+          [
+            "ask",
+            "Explain UTF-8 output",
+            "--output",
+            askTxtPath,
+            "--models",
+            "openai/gpt-4o-mini,google/gemini-2.5-flash",
+          ],
+          {
+            cwd: dir,
+            stdout: (m) => (askStdout += m),
+            stderr: () => {},
+            env: { AI_GATEWAY_API_KEY: "test-key" },
+            customCorroborate: makeCustomCorroborate(() => CLEAN_ASK_OUTCOME),
+          },
+        );
+        expect(askCode).toBe(EXIT_CODES.CLEAN);
+        expect(askStdout).toBe("");
+        expect(assertNoBomUtf8(askTxtPath)).toContain("Dissent Ledger");
+
+        // 5. adjudicate --output <path>
+        const adjJsonPath = path.join(outDir, "adjudicate.json");
+        let adjStdout = "";
+        const adjCode = await main(
+          [
+            "adjudicate",
+            reviewJsonPath,
+            "--check",
+            'node -e "process.exit(0)"',
+            "--format",
+            "json",
+            "--output",
+            adjJsonPath,
+          ],
+          {
+            cwd: dir,
+            stdout: (m) => (adjStdout += m),
+            stderr: () => {},
+          },
+        );
+        expect(adjCode).toBe(EXIT_CODES.CLEAN);
+        expect(adjStdout).toBe("");
+        const adjParsed = JSON.parse(assertNoBomUtf8(adjJsonPath));
+        expect(adjParsed.adjudication?.verdict).toBe("confirmed");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(outDir, { recursive: true, force: true });
+      }
+    });
+
+    it("--dry-run stays zero-network by default; --dry-run --fetch-pricing fetches live metadata ($0 spend) and falls back cleanly on error", async () => {
+      const dir = initGitRepoWithChange("dissent-pr1b-fetch-");
+      try {
+        let metadataCalls = 0;
+        const fetchGatewayMetadata = async () => {
+          metadataCalls++;
+          return {
+            data: [
+              {
+                id: "custom-vendor/nova-x",
+                context_window: 64_000,
+                tags: ["structured-output"],
+                pricing: { inputTokens: "0.000001", outputTokens: "0.000002" },
+              },
+              {
+                id: "google/gemini-2.5-flash",
+                context_window: 1_048_576,
+                tags: ["reasoning", "structured-output", "tool-use"],
+                pricing: { inputTokens: "0.00000015", outputTokens: "0.0000006" },
+              },
+            ],
+          };
+        };
+
+        // 1. Zero-network --dry-run (no --fetch-pricing) ignores fetchGatewayMetadata unless --fetch-pricing is passed
+        // Wait: without --fetch-pricing, dry-run must NOT call live gateway when fetchGatewayMetadata is omitted
+        let dryOut0 = "";
+        const code0 = await main(
+          ["review", "--dry-run", "--models", "custom-vendor/nova-x,google/gemini-2.5-flash"],
+          {
+            cwd: dir,
+            stdout: (m) => (dryOut0 += m),
+            stderr: () => {},
+          },
+        );
+        expect(code0).toBe(EXIT_CODES.CLEAN);
+        const parsed0 = JSON.parse(dryOut0);
+        expect(parsed0.estimate.maxEstimatedUsd).toBeNull();
+        expect(parsed0.estimate.unknownModels).toContain("gateway:custom-vendor/nova-x");
+        expect(metadataCalls).toBe(0);
+
+        // 2. --dry-run --fetch-pricing resolves unknown model pricing + context window for --max-cost
+        let dryOut1 = "";
+        const code1 = await main(
+          [
+            "review",
+            "--dry-run",
+            "--fetch-pricing",
+            "--max-cost",
+            "0.50",
+            "--models",
+            "custom-vendor/nova-x,google/gemini-2.5-flash",
+          ],
+          {
+            cwd: dir,
+            stdout: (m) => (dryOut1 += m),
+            stderr: () => {},
+            fetchGatewayMetadata,
+          },
+        );
+        expect(code1).toBe(EXIT_CODES.CLEAN);
+        expect(metadataCalls).toBe(1);
+        const parsed1 = JSON.parse(dryOut1);
+        expect(parsed1.dryRun).toBe(true);
+        expect(parsed1.estimate.pricingSource).toBe("gateway");
+        expect(parsed1.estimate.unknownModels).toEqual([]);
+        expect(parsed1.estimate.maxEstimatedUsd).toBeGreaterThan(0);
+        expect(parsed1.limits.limitingModel).toBe("custom-vendor/nova-x");
+        expect(parsed1.limits.limitingContextWindow).toBe(64_000);
+
+        // 3. Failure in --fetch-pricing falls back to offline pricing table cleanly
+        clearGatewayPricingCache();
+        let fallbackOut = "";
+        let fallbackErr = "";
+        const codeFallback = await main(
+          [
+            "ask",
+            "Check fallback",
+            "--dry-run",
+            "--fetch-pricing",
+            "--max-cost",
+            "0.50",
+            "--models",
+            "openai/gpt-4.1-mini,google/gemini-2.5-flash",
+          ],
+          {
+            cwd: dir,
+            stdout: (m) => (fallbackOut += m),
+            stderr: (m) => (fallbackErr += m),
+            fetchGatewayMetadata: async () => {
+              throw new Error("network unreachable");
+            },
+          },
+        );
+        expect(codeFallback).toBe(EXIT_CODES.CLEAN);
+        expect(fallbackErr).toContain("Failed to fetch live gateway pricing/metadata");
+        const parsedFallback = JSON.parse(fallbackOut);
+        expect(parsedFallback.estimate.pricingSource).toBe("offline");
+        expect(parsedFallback.estimate.maxEstimatedUsd).toBeGreaterThan(0);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("warns without failing when gateway lacks structured-output tag or when direct: routes are used", async () => {
+      const dir = initGitRepoWithChange("dissent-pr1b-cap-");
+      try {
+        let capOut = "";
+        let capErr = "";
+        const code = await main(
+          [
+            "review",
+            "--format",
+            "json",
+            "--models",
+            "custom-vendor/no-structured,direct:openai/gpt-4o-mini",
+          ],
+          {
+            cwd: dir,
+            stdout: (m) => (capOut += m),
+            stderr: (m) => (capErr += m),
+            env: { AI_GATEWAY_API_KEY: "test-key", OPENAI_API_KEY: "test-openai-key" },
+            fetchGatewayMetadata: async () => ({
+              data: [
+                {
+                  id: "custom-vendor/no-structured",
+                  context_window: 128_000,
+                  tags: ["tool-use"],
+                  pricing: { inputTokens: "0.000001", outputTokens: "0.000002" },
+                },
+              ],
+            }),
+            customCorroborate: makeCustomCorroborate(() => CLEAN_REVIEW_OUTCOME),
+          },
+        );
+        expect(code, capErr).toBe(EXIT_CODES.CLEAN);
+        expect(capErr).toContain("lacks 'structured-output' tag");
+        expect(capErr).toContain("direct route 'openai/gpt-4o-mini'");
+        const parsed = JSON.parse(capOut);
+        expect(parsed.capabilityWarnings).toHaveLength(2);
+        expect(parsed.status).toBe("clear");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps HTTP 403 fatal and surfaces paid-credit vs 401 auth hints in stderr, rendered text, and JSON", async () => {
+      const dir = initGitRepoWithChange("dissent-pr1b-403-");
+      try {
+        const makeStatusErrorCorroborate = (statusCode: number, msg: string): typeof corroborate =>
+          ((opts: CorroborateOptions<unknown, string>) => {
+            const witnesses: Record<string, unknown> = {};
+            for (const label of Object.keys(opts.witnesses)) {
+              const [provider = "openai", modelId = "gpt-4o-mini"] = label.split("-");
+              witnesses[label] = new MockLanguageModelV4({
+                provider,
+                modelId,
+                doGenerate: (async () => {
+                  throw statusCode === 403
+                    ? new GatewayForbiddenError({ message: msg, statusCode: 403 })
+                    : new GatewayAuthenticationError({ message: msg, statusCode: 401 });
+                }) as never,
+              });
+            }
+            return corroborate({
+              ...opts,
+              witnesses: witnesses as CorroborateOptions<unknown, string>["witnesses"],
+            });
+          }) as typeof corroborate;
+
+        // 1. HTTP 403 in witness failure -> exit 3, paid-credit hint
+        let out403 = "";
+        let err403 = "";
+        const code403 = await main(
+          ["review", "--format", "json", "--models", "openai/gpt-4o-mini,google/gemini-2.5-flash"],
+          {
+            cwd: dir,
+            stdout: (m) => (out403 += m),
+            stderr: (m) => (err403 += m),
+            env: { AI_GATEWAY_API_KEY: "test-key" },
+            customCorroborate: makeStatusErrorCorroborate(403, "Gateway forbidden"),
+          },
+        );
+        expect(code403, err403).toBe(EXIT_CODES.ALL_PROVIDERS_FAILED);
+        expect(err403).toContain("HTTP 403");
+        expect(err403).toMatch(/paid credit|billing/i);
+        expect(err403).toContain("HTTP 401");
+        const parsed403 = JSON.parse(out403);
+        expect(parsed403.status).toBe("all-failed");
+        expect(parsed403.hints?.[0]).toContain("HTTP 403");
+        expect(parsed403.rendered).toContain("Provider Access Hints");
+
+        // 2. HTTP 401 in witness failure -> exit 3, auth/API-key hint (not paid-credit)
+        let err401 = "";
+        const code401 = await main(
+          ["review", "--models", "openai/gpt-4o-mini,google/gemini-2.5-flash"],
+          {
+            cwd: dir,
+            stdout: () => {},
+            stderr: (m) => (err401 += m),
+            env: { AI_GATEWAY_API_KEY: "test-key" },
+            customCorroborate: makeStatusErrorCorroborate(401, "Unauthorized"),
+          },
+        );
+        expect(code401, err401).toBe(EXIT_CODES.ALL_PROVIDERS_FAILED);
+        expect(err401).toContain("HTTP 401");
+        expect(err401).toMatch(/authentication failed|API key/i);
+        expect(err401).not.toContain("paid credit");
+
+        // 3. Direct corroborate rejection with statusCode 403 -> fatal exit 3 + hint
+        let throwErr = "";
+        const throwCode = await main(
+          ["ask", "Test direct throw", "--models", "openai/gpt-4o-mini,google/gemini-2.5-flash"],
+          {
+            cwd: dir,
+            stdout: () => {},
+            stderr: (m) => (throwErr += m),
+            env: { AI_GATEWAY_API_KEY: "test-key" },
+            customCorroborate: (async () => {
+              const e = new Error("Forbidden by gateway") as Error & { statusCode: number };
+              e.statusCode = 403;
+              throw e;
+            }) as unknown as typeof corroborate,
+          },
+        );
+        expect(throwCode, throwErr).toBe(EXIT_CODES.ALL_PROVIDERS_FAILED);
+        expect(throwErr).toContain("HTTP 403");
+        expect(throwErr).toMatch(/paid credit|billing/i);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("prices tiered gateway models at highest tier for --max-cost and matches exact tier for computeActualCost", async () => {
+      const dir = initGitRepoWithChange("dissent-pr1b-tiers-");
+      try {
+        const tieredMetadata = async () => ({
+          data: [
+            {
+              id: "alibaba/tiered-test-a",
+              context_window: 131_072,
+              tags: ["structured-output"],
+              pricing: {
+                input: "0.000001",
+                output: "0.000002",
+                input_tiers: [
+                  { cost: "0.000001", min: 0, max: 32_000 },
+                  { cost: "0.000005", min: 32_000 },
+                ],
+                output_tiers: [
+                  { cost: "0.000002", min: 0, max: 32_000 },
+                  { cost: "0.000010", min: 32_000 },
+                ],
+              },
+            },
+            {
+              id: "anthropic/tiered-test-b",
+              context_window: 200_000,
+              tags: ["structured-output"],
+              pricing: {
+                input: "0.000001",
+                output: "0.000002",
+              },
+            },
+          ],
+        });
+
+        // Estimate with tiered metadata must use highest tier ($5/M in, $10/M out) rather than base ($1/M, $2/M).
+        // For 1000 input + 8192 output tokens on model A alone:
+        //   base tier = (1000/1e6)*1 + (8192/1e6)*2 = $0.017384
+        //   high tier = (1000/1e6)*5 + (8192/1e6)*10 = $0.086920
+        // + model B ($0.017384) -> total ~$0.104 > $0.05 cap, whereas base-only total (~$0.035) would falsely pass!
+        const fetched = await fetchGatewayCatalogCached(undefined, {
+          fetchMetadata: tieredMetadata,
+        });
+        const est = estimateRunCost({
+          routes: ["gateway:alibaba/tiered-test-a", "gateway:anthropic/tiered-test-b"],
+          estimatedInputTokensPerWitness: 1000,
+          maxOutputTokensPerWitness: 8192,
+          livePricing: fetched.pricing,
+        });
+        expect(est.maxEstimatedUsd).toBeGreaterThan(0.1);
+
+        // Enforce --max-cost 0.05 via CLI: must reject BEFORE spend using high tier
+        clearGatewayPricingCache();
+        let called = false;
+        let capErr = "";
+        const capCode = await main(
+          [
+            "review",
+            "--dry-run",
+            "--fetch-pricing",
+            "--max-cost",
+            "0.05",
+            "--models",
+            "alibaba/tiered-test-a,anthropic/tiered-test-b",
+          ],
+          {
+            cwd: dir,
+            stdout: () => {},
+            stderr: (m) => (capErr += m),
+            fetchGatewayMetadata: tieredMetadata,
+            customCorroborate: makeCustomCorroborate(
+              () => CLEAN_REVIEW_OUTCOME,
+              () => {
+                called = true;
+              },
+            ),
+          },
+        );
+        expect(capCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+        expect(capErr).toContain("exceeds --max-cost limit");
+        expect(called).toBe(false);
+
+        // Actual cost matches base tier for 1,000 input tokens and high tier for 40,000 input tokens
+        const lowCost = computeActualCost(
+          { w1: { inputTokens: 1_000, outputTokens: 1_000 } },
+          { w1: "gateway:alibaba/tiered-test-a" },
+          fetched.pricing,
+        );
+        expect(lowCost).toBeCloseTo(0.003, 6);
+
+        const highCost = computeActualCost(
+          { w1: { inputTokens: 40_000, outputTokens: 1_000 } },
+          { w1: "gateway:alibaba/tiered-test-a" },
+          fetched.pricing,
+        );
+        expect(highCost).toBeCloseTo(0.21, 6);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("expires gateway metadata cache after GATEWAY_CACHE_TTL_MS (24h)", async () => {
+      let calls = 0;
+      const t0 = 1_700_000_000_000;
+      const fetcher = async () => {
+        calls++;
+        return {
+          data: [
+            {
+              id: "custom/ttl-model",
+              pricing: {
+                input: calls === 1 ? "0.000001" : "0.000002",
+                output: "0.000004",
+              },
+            },
+          ],
+        };
+      };
+
+      const first = await fetchGatewayCatalogCached(undefined, {
+        fetchMetadata: fetcher,
+        nowMs: t0,
+      });
+      expect(calls).toBe(1);
+      expect(first.pricing["custom/ttl-model"]?.inputPerMillionUsd).toBe(1);
+
+      const hit = await fetchGatewayCatalogCached(undefined, {
+        fetchMetadata: fetcher,
+        nowMs: t0 + GATEWAY_CACHE_TTL_MS - 1_000,
+      });
+      expect(calls).toBe(1);
+      expect(hit.pricing["custom/ttl-model"]?.inputPerMillionUsd).toBe(1);
+
+      const refreshed = await fetchGatewayCatalogCached(undefined, {
+        fetchMetadata: fetcher,
+        nowMs: t0 + GATEWAY_CACHE_TTL_MS,
+      });
+      expect(calls).toBe(2);
+      expect(refreshed.pricing["custom/ttl-model"]?.inputPerMillionUsd).toBe(2);
     });
   });
 });

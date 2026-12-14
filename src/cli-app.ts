@@ -166,6 +166,7 @@ export function createCli(deps: CliDeps = {}): Command {
     .addOption(
       new Option("--format <format>", "Output format: text | json").choices(["text", "json"]),
     )
+    .option("--output <path>", "Write output (text or JSON) cleanly as UTF-8 to file")
     .addOption(
       new Option(
         "--fail-on <severity>",
@@ -195,6 +196,7 @@ export function createCli(deps: CliDeps = {}): Command {
       parsePositiveInt,
     )
     .option("--max-cost <usd>", "Maximum worst-case estimated USD spend", parsePositiveNumber)
+    .option("--fetch-pricing", "Fetch live gateway pricing & model metadata (metadata-only GET)")
     .option("--dry-run", "Preview routes, context, and diff without making network calls")
     .option("--worktree", "Run checks inside an isolated temporary git worktree")
     .option("-q, --quiet", "Suppress progress stderr messages")
@@ -241,6 +243,7 @@ export function createCli(deps: CliDeps = {}): Command {
         excludeAuthor: cmdOpts.excludeAuthor,
         strictAuthorMatch: cmdOpts.strictAuthorMatch,
         format: cmdOpts.format,
+        output: cmdOpts.output,
         failOn: cmdOpts.failOn,
         noEpistemicExit: cmdOpts.epistemicExit === false,
         maxDiffBytes: cmdOpts.maxDiffBytes,
@@ -260,6 +263,7 @@ export function createCli(deps: CliDeps = {}): Command {
         maxOutputTokens: cmdOpts.maxOutputTokens,
         maxInputTokens: cmdOpts.maxInputTokens,
         maxCost: cmdOpts.maxCost,
+        fetchPricing: cmdOpts.fetchPricing,
         dryRun: cmdOpts.dryRun,
         quiet: cmdOpts.quiet,
         signal: deps.signal,
@@ -298,6 +302,7 @@ export function createCli(deps: CliDeps = {}): Command {
     .addOption(
       new Option("--format <format>", "Output format: text | json").choices(["text", "json"]),
     )
+    .option("--output <path>", "Write output (text or JSON) cleanly as UTF-8 to file")
     .option(
       "--allow-secret-files <glob>",
       "Allow specific secret/binary file glob (repeatable)",
@@ -314,6 +319,7 @@ export function createCli(deps: CliDeps = {}): Command {
       parsePositiveInt,
     )
     .option("--max-cost <usd>", "Maximum worst-case estimated USD spend", parsePositiveNumber)
+    .option("--fetch-pricing", "Fetch live gateway pricing & model metadata (metadata-only GET)")
     .option("--dry-run", "Preview routes and context without making network calls")
     .option("--trust-repo-config", "Trust repository-local .dissentrc.json sensitive keys")
     .option("-q, --quiet", "Suppress progress stderr messages")
@@ -339,6 +345,7 @@ export function createCli(deps: CliDeps = {}): Command {
         strictFillRequired: cmdOpts.strictFillRequired,
         strictCoverage: cmdOpts.strictCoverage,
         format: cmdOpts.format,
+        output: cmdOpts.output,
         allowSecretFiles: cmdOpts.allowSecretFiles,
         allowSecretContent: cmdOpts.allowSecretContent,
         timeout: cmdOpts.timeout,
@@ -347,6 +354,7 @@ export function createCli(deps: CliDeps = {}): Command {
         maxOutputTokens: cmdOpts.maxOutputTokens,
         maxInputTokens: cmdOpts.maxInputTokens,
         maxCost: cmdOpts.maxCost,
+        fetchPricing: cmdOpts.fetchPricing,
         dryRun: cmdOpts.dryRun,
         quiet: cmdOpts.quiet,
         signal: deps.signal,
@@ -417,6 +425,7 @@ export function createCli(deps: CliDeps = {}): Command {
         .choices(["text", "json"])
         .default("text"),
     )
+    .option("--output <path>", "Write output (text or JSON) cleanly as UTF-8 to file")
     .option("--no-epistemic-exit", "Suppress epistemic exit code 2 to 0")
     .option("-q, --quiet", "Suppress progress stderr messages")
     .action(async (ledger, cmdOpts) => {
@@ -445,6 +454,7 @@ export function createCli(deps: CliDeps = {}): Command {
         requireOfflineReceipt: cmdOpts.requireOfflineReceipt,
         escalateOnReview: cmdOpts.escalateOnReview,
         format: cmdOpts.format,
+        output: cmdOpts.output,
         noEpistemicExit: cmdOpts.epistemicExit === false,
         quiet: cmdOpts.quiet,
         signal: deps.signal,

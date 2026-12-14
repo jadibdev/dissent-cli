@@ -1,6 +1,7 @@
 import type { Ledger } from "dissent";
 import { evaluateVerdictGate, type PresetGateRule } from "../presets.js";
 import { checkWitnessConsistency, type ConsistencyWarning } from "../consistency.js";
+import { extractProviderStatusHints } from "../errors.js";
 import { EXIT_CODES } from "../exit-codes.js";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../pricing.js";
 import {
@@ -19,6 +20,7 @@ export interface AnalyzeOptions {
   strictAuthorMatch?: boolean | undefined;
   gateQuorum?: "any" | "majority" | "all" | undefined;
   maxOutputTokens?: number | undefined;
+  quiet?: boolean | undefined;
 }
 
 export function analyze(
@@ -78,16 +80,29 @@ export function analyze(
         (recAny.error?.kind === "truncated" || recAny.error?.finishReason === "length")) ||
       recAny.finishReason === "length"
     ) {
+      const outputTokens =
+        typeof recAny.usage?.outputTokens === "number" ? recAny.usage.outputTokens : undefined;
+      const reasoningTokens =
+        typeof recAny.usage?.reasoningTokens === "number"
+          ? recAny.usage.reasoningTokens
+          : undefined;
+      const detailParts: string[] = [
+        "finishReason: length",
+        ...(outputTokens !== undefined ? [`outputTokens: ${outputTokens}`] : []),
+        `reasoningTokens: ${reasoningTokens !== undefined ? reasoningTokens : "n/a"}`,
+        `maxOutputTokens: ${maxOutputTokens}`,
+      ];
+      const message = `Output token budget exhausted (${detailParts.join(", ")}) before completing schema JSON; retry with a higher --max-output-tokens.`;
       truncatedWitnesses.push({
         label,
-        ...(typeof recAny.usage?.reasoningTokens === "number"
-          ? { reasoningTokens: recAny.usage.reasoningTokens }
-          : {}),
-        ...(typeof recAny.usage?.outputTokens === "number"
-          ? { outputTokens: recAny.usage.outputTokens }
-          : {}),
+        ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
         maxOutputTokens,
+        message,
       });
+      if (!analyzeOpts.quiet) {
+        runtime.writeErr(`[truncated] [${label}] ${message}\n`);
+      }
     }
 
     if (wRecord.status === "answered" && wRecord.output) {
@@ -150,6 +165,13 @@ export function analyze(
     }
   }
 
+  const providerHints = extractProviderStatusHints(ledger.witnesses as Record<string, unknown>);
+  if (!analyzeOpts.quiet) {
+    for (const hint of providerHints) {
+      runtime.writeErr(`${hint}\n`);
+    }
+  }
+
   return {
     ok: true,
     value: {
@@ -158,6 +180,7 @@ export function analyze(
       disqualifiedWitnesses,
       consistencyWarnings,
       truncatedWitnesses,
+      ...(providerHints.length > 0 ? { providerHints } : {}),
       promptInjectionSuspected,
       contextInsufficientQuorum,
       unanimousContextInsufficient,

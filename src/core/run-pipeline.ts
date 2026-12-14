@@ -38,7 +38,7 @@ import { resolveSchemaPresetForAdjudication, resolveSchemaPreset } from "./pipel
 import { resolveRoutes } from "./pipeline/routes.js";
 import { preflightBudget } from "./pipeline/budget.js";
 import { buildPrompt } from "./pipeline/prompt.js";
-import { dispatch, executeNamedChecks } from "./pipeline/dispatch.js";
+import { dispatch, executeNamedChecks, handleInterruptedDispatch } from "./pipeline/dispatch.js";
 import { analyze } from "./pipeline/analyze.js";
 import { runAdjudicationStage } from "./pipeline/adjudicate.js";
 import { formatChecksSection, serialize } from "./pipeline/serialize.js";
@@ -146,23 +146,48 @@ async function executePipelineStages(
       (!policy.dryRun && !hasTestMocks && hasGatewayRoutes && Boolean(gwKey));
 
     if (shouldFetchMetadata) {
+      const pipelineSignal = (options as { signal?: AbortSignal }).signal;
       try {
-        const fetched = await fetchGatewayCatalogCached(
-          gwKey,
-          deps.fetchGatewayMetadata ? { fetchMetadata: deps.fetchGatewayMetadata } : undefined,
-        );
+        const fetched = await fetchGatewayCatalogCached(gwKey, {
+          ...(deps.fetchGatewayMetadata ? { fetchMetadata: deps.fetchGatewayMetadata } : {}),
+          signal: pipelineSignal,
+        });
         prefetchedMetadata = {
           livePricing: fetched.pricing,
           liveCatalog: fetched.catalog,
           metadataAttempted: true,
         };
       } catch (err) {
+        if (pipelineSignal?.aborted) {
+          const interrupted = handleInterruptedDispatch(
+            pipelineSignal,
+            new Map(),
+            undefined,
+            schemaRes.value,
+            routesRes.value,
+            policy,
+            runtime,
+          );
+          if (!interrupted.ok) return interrupted.failure;
+        }
         prefetchedMetadata = { metadataAttempted: true };
         if (policy.fetchPricing && !policy.quiet) {
           runtime.writeErr(
             `[pricing] Warning: Failed to fetch live gateway pricing/metadata (${err instanceof Error ? err.message : String(err)}); falling back to offline pricing table.\n`,
           );
         }
+      }
+      if (pipelineSignal?.aborted) {
+        const interrupted = handleInterruptedDispatch(
+          pipelineSignal,
+          new Map(),
+          undefined,
+          schemaRes.value,
+          routesRes.value,
+          policy,
+          runtime,
+        );
+        if (!interrupted.ok) return interrupted.failure;
       }
     }
 

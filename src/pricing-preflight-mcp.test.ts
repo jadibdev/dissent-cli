@@ -940,7 +940,7 @@ describe("pricing, preflight, consistency, dry-run, and hardened MCP", () => {
             "adjudicate",
             reviewJsonPath,
             "--check",
-            "node -e process.exit(0)",
+            'node -e "process.exit(0)"',
             "--format",
             "json",
             "--output",

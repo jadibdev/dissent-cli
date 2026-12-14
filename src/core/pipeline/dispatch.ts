@@ -126,10 +126,10 @@ function buildPartialLedgerFromSettled(
   };
 }
 
-function handleInterruptedDispatch(
+export function handleInterruptedDispatch(
   signal: AbortSignal,
   settledWitnesses: Map<string, any>,
-  input: ResolvedInputState,
+  input: ResolvedInputState | undefined,
   schemaState: SchemaPresetState,
   routesState: RoutesState,
   policy: PipelinePolicy,
@@ -147,7 +147,7 @@ function handleInterruptedDispatch(
     gating: policy.gating,
     blind: policy.blind,
     ...(schemaState.presetMeta ? { preset: schemaState.presetMeta } : {}),
-    ...(input.kind === "review"
+    ...(input?.kind === "review"
       ? {
           diff: input.diffRes.meta,
           contextFiles: input.contextRes.contextFiles,
@@ -158,7 +158,7 @@ function handleInterruptedDispatch(
           ),
           unavailableContextFiles: input.contextRes.unavailableContextFiles,
         }
-      : input.kind === "ask"
+      : input?.kind === "ask"
         ? {
             contextFiles: input.contextRes.contextFiles,
             contextBytes: input.contextRes.contextBytes,

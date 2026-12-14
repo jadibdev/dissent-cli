@@ -123,12 +123,14 @@ export async function preflightBudget(
       (runtime.deps.env ?? process.env)["AI_GATEWAY_API_KEY"] ?? process.env["AI_GATEWAY_API_KEY"];
     if (gwKey || policy.fetchPricing || runtime.deps.fetchGatewayMetadata) {
       try {
-        const fetched = await fetchGatewayCatalogCached(
-          gwKey,
-          runtime.deps.fetchGatewayMetadata
+        const budgetSignal =
+          input.kind === "review" ? input.reviewOpts.signal : input.askOpts.signal;
+        const fetched = await fetchGatewayCatalogCached(gwKey, {
+          ...(runtime.deps.fetchGatewayMetadata
             ? { fetchMetadata: runtime.deps.fetchGatewayMetadata }
-            : undefined,
-        );
+            : {}),
+          signal: budgetSignal,
+        });
         livePricing = fetched.pricing;
         liveCatalog = fetched.catalog;
         estimate = estimateRunCost({

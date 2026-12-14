@@ -414,6 +414,7 @@ export async function fetchGatewayCatalogCached(
   deps?: {
     fetchMetadata?: () => Promise<RawGatewayMetadataResponse>;
     fetchImpl?: typeof fetch;
+    signal?: AbortSignal | undefined;
     nowMs?: number | undefined;
     ttlMs?: number | undefined;
   },
@@ -432,20 +433,30 @@ export async function fetchGatewayCatalogCached(
     meta = await deps.fetchMetadata();
   } else {
     const fetchFn = deps?.fetchImpl ?? fetch;
+    const timeoutSignal = AbortSignal.timeout(10_000);
+    const requestSignal = deps?.signal
+      ? AbortSignal.any([deps.signal, timeoutSignal])
+      : timeoutSignal;
     let loaded: RawGatewayMetadataResponse | undefined;
     try {
       const resp = await fetchFn(GATEWAY_MODELS_ENDPOINT, {
         method: "GET",
         headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(10_000),
+        signal: requestSignal,
       });
       if (resp.ok) {
         loaded = (await resp.json()) as RawGatewayMetadataResponse;
       }
-    } catch {
+    } catch (err) {
+      if (deps?.signal?.aborted) {
+        throw err;
+      }
       // Fallback below when gatewayApiKey is available
     }
     if (!loaded) {
+      if (deps?.signal?.aborted) {
+        throw deps.signal.reason ?? new Error("Aborted");
+      }
       if (!gatewayApiKey) {
         throw new Error(`Failed to fetch gateway model metadata from ${GATEWAY_MODELS_ENDPOINT}.`);
       }

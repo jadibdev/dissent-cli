@@ -114,7 +114,16 @@ export function createCli(deps: CliDeps = {}): Command {
         "diff-only",
       ]),
     )
-    .option("--check <cmd>", "Run deterministic verification check command in background")
+    .option(
+      "--check <cmd>",
+      "Run deterministic verification check command in background (repeatable; optional name=cmd label)",
+      collectList,
+    )
+    .option(
+      "--auto-check",
+      "Auto-detect and run stack checks (typecheck, lint, test) from repo manifests",
+    )
+    .option("--no-auto-check", "Disable global autoCheck for this run")
     .option("--check-cwd <path>", "Working directory for --check (contained within repo root)")
     .option("--check-timeout <ms>", "Timeout for --check command in milliseconds", parsePositiveInt)
     .option("--check-env <KEY=VAL>", "Environment variable for --check (repeatable)", collectList)
@@ -220,6 +229,8 @@ export function createCli(deps: CliDeps = {}): Command {
         files: cmdOpts.files,
         contextMode: cmdOpts.contextMode,
         check: cmdOpts.check,
+        autoCheck: cmdOpts.autoCheck,
+        repoConfigChecksFromRepo: loaded.checksFromRepo,
         checkCwd: cmdOpts.checkCwd,
         checkTimeout: cmdOpts.checkTimeout,
         checkEnv: cmdOpts.checkEnv,
@@ -382,7 +393,17 @@ export function createCli(deps: CliDeps = {}): Command {
         "Override preset verdict gate quorum: any | majority | all",
       ).choices(["any", "majority", "all"]),
     )
-    .option("--check <cmd>", "Run local verification check command")
+    .option(
+      "--check <cmd>",
+      "Run local verification check command (repeatable; optional name=cmd label)",
+      collectList,
+    )
+    .option(
+      "--auto-check",
+      "Auto-detect and run stack checks (typecheck, lint, test) from repo manifests",
+    )
+    .option("--no-auto-check", "Disable global autoCheck for this run")
+    .option("--trust-repo-config", "Trust repo-local .dissentrc.json sensitive overrides")
     .option("--check-cwd <path>", "Working directory for --check (contained within repo root)")
     .option("--check-timeout <ms>", "Timeout for --check command in milliseconds", parsePositiveInt)
     .option("--check-env <KEY=VAL>", "Environment variable for --check (repeatable)", collectList)
@@ -399,12 +420,23 @@ export function createCli(deps: CliDeps = {}): Command {
     .option("--no-epistemic-exit", "Suppress epistemic exit code 2 to 0")
     .option("-q, --quiet", "Suppress progress stderr messages")
     .action(async (ledger, cmdOpts) => {
+      const cwd = deps.cwd ?? process.cwd();
+      const loaded = loadConfig({
+        cwd,
+        homeDir: deps.homeDir,
+        trustRepoConfig: cmdOpts.trustRepoConfig,
+      });
       const adjudicateOpts: AdjudicateOptions = {
         ledgerPath: ledger,
         preset: cmdOpts.preset,
         gateQuorum: cmdOpts.gateQuorum,
         evidence: cmdOpts.evidence,
         check: cmdOpts.check,
+        autoCheck: cmdOpts.autoCheck,
+        repoConfig: loaded.config,
+        repoConfigTrusted: loaded.trusted,
+        repoConfigChecksFromRepo: loaded.checksFromRepo,
+        configOverrides: loaded.configOverrides,
         checkCwd: cmdOpts.checkCwd,
         checkTimeout: cmdOpts.checkTimeout,
         checkEnv: cmdOpts.checkEnv,

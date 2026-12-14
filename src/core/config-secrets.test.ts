@@ -162,6 +162,65 @@ describe("config.ts & secrets-filter.ts", () => {
       expect(() => loadPresetBundle("code-review@999")).toThrow(/version mismatch/);
       expect(loadPresetBundle("code-review@1").id).toBe("code-review");
     });
+
+    it("blocks repo checks without trust, tracks checksFromRepo with trust, and always blocks repo autoCheck", () => {
+      const repoDir = path.join(tempDir, "repo-checks");
+      const globalPath = path.join(tempDir, "global-cfg.json");
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(
+        globalPath,
+        JSON.stringify({
+          checks: { lint: "pnpm lint" },
+          autoCheck: true,
+        }),
+      );
+      fs.writeFileSync(
+        path.join(repoDir, ".dissentrc.json"),
+        JSON.stringify({
+          checks: { test: "vitest run" },
+          autoCheck: true,
+        }),
+      );
+
+      // Untrusted repo config keeps global checks (checksFromRepo: false) and global autoCheck, blocks repo overrides
+      const untrusted = loadConfig({
+        cwd: repoDir,
+        repoRoot: repoDir,
+        trustRepoConfig: false,
+        globalConfigPath: globalPath,
+      });
+      expect(untrusted.checksFromRepo).toBe(false);
+      expect(untrusted.config.checks).toEqual({ lint: "pnpm lint" });
+      expect(untrusted.configOverrides.some((o) => o.includes("[BLOCKED] checks"))).toBe(true);
+      expect(untrusted.configOverrides.some((o) => o.includes("[BLOCKED] autoCheck"))).toBe(true);
+
+      // Even with trustRepoConfig: true, repo autoCheck is STILL blocked; repo checks sets checksFromRepo: true
+      const trustedNoGlobal = loadConfig({
+        cwd: repoDir,
+        repoRoot: repoDir,
+        trustRepoConfig: true,
+        globalConfigPath: path.join(tempDir, "missing-global.json"),
+      });
+      expect(trustedNoGlobal.checksFromRepo).toBe(true);
+      expect(trustedNoGlobal.config.checks).toEqual({ test: "vitest run" });
+      expect(trustedNoGlobal.config.autoCheck).toBeUndefined();
+      expect(trustedNoGlobal.configOverrides.some((o) => o.includes("[ALLOWED] checks"))).toBe(
+        true,
+      );
+      expect(trustedNoGlobal.configOverrides.some((o) => o.includes("[BLOCKED] autoCheck"))).toBe(
+        true,
+      );
+
+      // Global config alone permits autoCheck and checksFromRepo: false
+      const globalOnly = loadConfig({
+        cwd: tempDir,
+        repoRoot: tempDir,
+        globalConfigPath: globalPath,
+      });
+      expect(globalOnly.checksFromRepo).toBe(false);
+      expect(globalOnly.config.autoCheck).toBe(true);
+      expect(globalOnly.config.checks).toEqual({ lint: "pnpm lint" });
+    });
   });
 
   describe("secrets-filter.ts", () => {

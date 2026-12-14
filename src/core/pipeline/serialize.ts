@@ -4,10 +4,12 @@ import { computeActualCost } from "../pricing.js";
 import { computeStatusAndExitCode } from "../exit-codes.js";
 import {
   emitJsonEnvelope,
+  toCheckSummaryEntries,
   writeAtomicJson,
   type AdjudicateStageState,
   type AnalyzeState,
   type BudgetState,
+  type CheckSummaryEntry,
   type CliEnvelope,
   type DispatchState,
   type HandlerResult,
@@ -18,6 +20,21 @@ import {
   type RoutesState,
   type SchemaPresetState,
 } from "./types.js";
+
+export function formatChecksSection(checks: CheckSummaryEntry[] | undefined): string {
+  if (!checks || checks.length === 0) return "";
+  const lines = ["\n\n## Checks"];
+  for (const c of checks) {
+    const statusLabel = c.envMissing
+      ? "ENV-MISSING (exit 1)"
+      : `${c.outcome.toUpperCase()} (exit ${c.exitCode})`;
+    const bodySuffix = c.scriptBody ? ` -> ${c.scriptBody}` : "";
+    lines.push(
+      `- **${c.name}** (\`${c.command}${bodySuffix}\`): ${statusLabel}, ${c.durationMs}ms`,
+    );
+  }
+  return lines.join("\n");
+}
 import type { OmittedFileEntry } from "../context-loader.js";
 
 function mergeOmittedEntries(
@@ -61,6 +78,11 @@ export function serialize(
     labelToRoute,
     budgetState.livePricing,
   );
+  const checksSummary =
+    dispatchState.checkResults && dispatchState.checkResults.length > 0
+      ? toCheckSummaryEntries(dispatchState.checkResults)
+      : undefined;
+  const checkEnvMissing = Boolean(dispatchState.checkResults?.some((r) => r.envMissing));
 
   if (input.kind === "review") {
     const { status, exitCode } = computeStatusAndExitCode({
@@ -76,6 +98,7 @@ export function serialize(
       unanimousContextInsufficient: analyzeState.unanimousContextInsufficient,
       truncatedDiff: input.diffRes.meta.truncated,
       verdictGateBlocked: gateEnvelope?.blocked ?? false,
+      checkEnvMissing,
     });
 
     const mergedOmitted = Array.from(
@@ -130,6 +153,7 @@ export function serialize(
       consistencyWarnings: analyzeState.consistencyWarnings,
       truncatedWitnesses: analyzeState.truncatedWitnesses,
       promptInjectionSuspected: analyzeState.promptInjectionSuspected,
+      ...(checksSummary ? { checks: checksSummary } : {}),
       configOverrides: policy.configOverrides,
       usage: ledger.usage as Record<string, unknown>,
       ledger,
@@ -169,6 +193,7 @@ export function serialize(
         rendered += `\n\n## Adjudication: ${adjudicationResult.verdict.toUpperCase()}\n`;
         rendered += `Verdict Reason: ${adjudicationResult.verdictReason}\n`;
       }
+      rendered += formatChecksSection(checksSummary);
       if (analyzeState.consistencyWarnings.length > 0) {
         rendered += "\n\n## Consistency Warnings\n";
         for (const cw of analyzeState.consistencyWarnings) {
@@ -241,6 +266,7 @@ export function serialize(
     noEpistemicExit: policy.noEpistemicExit,
     truncatedDiff: input.envelopeTruncatedDiff,
     verdictGateBlocked: gateEnvelope?.blocked ?? false,
+    checkEnvMissing,
   });
 
   const envelope: CliEnvelope = {
@@ -251,6 +277,10 @@ export function serialize(
     blind: true,
     preset: schemaState.presetMeta,
     gate: gateEnvelope,
+    ...(checksSummary ? { checks: checksSummary } : {}),
+    ...(policy.configOverrides && policy.configOverrides.length > 0
+      ? { configOverrides: policy.configOverrides }
+      : {}),
     ledger,
     adjudication: adjRes,
   };
@@ -271,7 +301,8 @@ export function serialize(
       `- **Evidence items evaluated:** ${evidenceList.length}\n` +
       `- **Settlements (${adjRes.settlements.length}):** ${adjRes.settlements.map((s) => s.path).join(", ") || "none"}\n` +
       `- **Conflicts (${adjRes.conflicts.length}):** ${adjRes.conflicts.map((c) => c.path).join(", ") || "none"}\n\n` +
-      formatLedger(ledger, { adjudication: adjRes });
+      formatLedger(ledger, { adjudication: adjRes }) +
+      formatChecksSection(checksSummary);
     runtime.writeOut(rendered + "\n");
   }
 

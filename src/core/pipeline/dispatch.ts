@@ -9,6 +9,13 @@ import {
   resolveContainedCheckCwd,
   type CheckRunResult,
 } from "../check-runner.js";
+import {
+  checkSpecsMatch,
+  createDirectoryManifestReader,
+  detectAutoChecks,
+  formatCheckSpecDisplay,
+  type NamedCheckSpec,
+} from "../auto-check.js";
 import { createIsolatedWorktree, type WorktreeSession } from "../worktree.js";
 import { createCheckEvidence, loadEvidenceFile } from "../evidence-loader.js";
 import { resolveRunOutcome, EXIT_CODES } from "../exit-codes.js";
@@ -17,6 +24,7 @@ import {
   buildCheckBaseEnv,
   emitJsonEnvelope,
   fail,
+  toCheckSummaryEntries,
   writeAtomicJson,
   type CliEnvelope,
   type DispatchState,
@@ -28,6 +36,68 @@ import {
   type SchemaPresetState,
   type StageResult,
 } from "./types.js";
+
+export async function executeNamedChecks(
+  specs: NamedCheckSpec[],
+  options: {
+    cwd: string;
+    isFreshWorktree?: boolean | undefined;
+    worktreeRoot?: string | undefined;
+    hostRepoRoot?: string | undefined;
+    timeoutMs: number;
+    signal?: AbortSignal | undefined;
+    inheritEnv?: boolean | undefined;
+    baseEnv?: NodeJS.ProcessEnv | undefined;
+    extraEnv?: Record<string, string> | undefined;
+    showCheckOutput?: boolean | undefined;
+    quiet: boolean;
+    writeErr: (m: string) => void;
+  },
+): Promise<CheckRunResult[]> {
+  const results: CheckRunResult[] = [];
+  for (const spec of specs) {
+    if (options.signal?.aborted) break;
+    if (!options.quiet) {
+      options.writeErr(`[check] Running ${formatCheckSpecDisplay(spec)}\n`);
+    }
+    const res = await runCheckCommand(spec.command, {
+      cwd: options.cwd,
+      name: spec.name,
+      source: spec.source,
+      stack: spec.stack,
+      scriptBody: spec.scriptBody,
+      isFreshWorktree: options.isFreshWorktree,
+      worktreeRoot: options.worktreeRoot,
+      hostRepoRoot: options.hostRepoRoot,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+      inheritEnv: options.inheritEnv,
+      baseEnv: options.baseEnv,
+      extraEnv: options.extraEnv,
+    });
+    results.push(res);
+    if (!options.quiet) {
+      const outcomeLabel = res.envMissing ? "env-missing" : res.outcome;
+      options.writeErr(
+        `[check] Outcome (${spec.name}): ${outcomeLabel} (exit ${res.exitCode}, ${res.durationMs}ms)\n`,
+      );
+    }
+    if (options.showCheckOutput) {
+      if (res.stdout) options.writeErr(`[check stdout (${spec.name})]\n${res.stdout}\n`);
+      if (res.stderr) options.writeErr(`[check stderr (${spec.name})]\n${res.stderr}\n`);
+    }
+  }
+  if (results.length > 1 && !options.quiet) {
+    const summary = results
+      .map(
+        (r, i) =>
+          `${r.name ?? `check-${i + 1}`}: ${r.envMissing ? "ENV-MISSING" : r.outcome.toUpperCase()}`,
+      )
+      .join(" · ");
+    options.writeErr(`[check] Summary: ${summary}\n`);
+  }
+  return results;
+}
 
 function buildPartialLedgerFromSettled(
   settledWitnesses: Map<string, any>,
@@ -151,11 +221,13 @@ export async function dispatch(
       }
     }
 
-    if (adj.check) {
+    let checkResults: CheckRunResult[] = [];
+    if (input.resolvedChecks.length > 0) {
       let checkCwd: string;
       let extraEnv: Record<string, string> | undefined;
+      let gitRoot: string;
       try {
-        const gitRoot = resolveGitRoot(runtime.cwd);
+        gitRoot = resolveGitRoot(runtime.cwd);
         checkCwd = resolveContainedCheckCwd(gitRoot, runtime.cwd, adj.checkCwd);
         if (adj.checkEnv) {
           extraEnv = parseCheckEnvEntries(adj.checkEnv);
@@ -170,28 +242,22 @@ export async function dispatch(
         );
       }
 
-      if (!policy.quiet) {
-        runtime.writeErr(`[check] Running command: ${adj.check}\n`);
-      }
-      const checkResult = await runCheckCommand(adj.check, {
+      checkResults = await executeNamedChecks(input.resolvedChecks, {
         cwd: checkCwd,
+        hostRepoRoot: gitRoot,
         timeoutMs: adj.checkTimeout ?? 60_000,
         signal: adj.signal,
         inheritEnv: adj.checkEnvInherit,
         baseEnv: buildCheckBaseEnv(runtime.deps.env),
         extraEnv,
+        showCheckOutput: adj.showCheckOutput,
+        quiet: policy.quiet,
+        writeErr: runtime.writeErr,
       });
-      if (!policy.quiet) {
-        runtime.writeErr(
-          `[check] Outcome: ${checkResult.outcome} (exit ${checkResult.exitCode}, ${checkResult.durationMs}ms)\n`,
-        );
-      }
-      if (adj.showCheckOutput) {
-        if (checkResult.stdout) runtime.writeErr(`[check stdout]\n${checkResult.stdout}\n`);
-        if (checkResult.stderr) runtime.writeErr(`[check stderr]\n${checkResult.stderr}\n`);
-      }
       const diffSha = ((input.ledger as any).diff?.sha256 ?? input.envelopeDiffSha ?? "") as string;
-      evidenceList.push(createCheckEvidence(checkResult, diffSha));
+      for (const checkResult of checkResults) {
+        evidenceList.push(createCheckEvidence(checkResult, diffSha));
+      }
     }
 
     if (policy.requireOfflineReceipt) {
@@ -221,7 +287,7 @@ export async function dispatch(
       ok: true,
       value: {
         ledger: input.ledger,
-        checkResult: undefined,
+        checkResults: checkResults.length > 0 ? checkResults : undefined,
         evidenceList,
       },
     };
@@ -252,13 +318,9 @@ export async function dispatch(
   const opts = input.kind === "review" ? input.reviewOpts : input.askOpts;
   const settledWitnesses = new Map<string, any>();
 
-  let checkResult: CheckRunResult | undefined;
-  if (input.kind === "review" && input.reviewOpts.check) {
+  let checkResults: CheckRunResult[] = [];
+  if (input.kind === "review" && input.resolvedChecks.length > 0) {
     const rev = input.reviewOpts;
-    if (!policy.quiet) {
-      runtime.writeErr(`[check] Running command: ${rev.check}\n`);
-    }
-
     const gitRoot = resolveGitRoot(runtime.cwd);
     let checkCwd: string;
     let worktreeSession: WorktreeSession | undefined;
@@ -301,14 +363,35 @@ export async function dispatch(
         );
       }
 
+      if (worktreeSession && input.resolvedChecks.some((c) => c.source === "auto-check")) {
+        const wtDetected = detectAutoChecks(
+          createDirectoryManifestReader(checkCwd, worktreeSession.worktreePath),
+        );
+        if (!checkSpecsMatch(wtDetected, input.resolvedChecks)) {
+          return fail(
+            runtime,
+            "Error: Auto-detected checks in isolated worktree differ from reviewed-revision preview; aborting before execution.\n",
+            "Auto-check mismatch between preview and worktree",
+            EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            "auto-check-mismatch",
+          );
+        }
+      }
+
       const extraEnv = rev.checkEnv ? parseCheckEnvEntries(rev.checkEnv) : undefined;
-      checkResult = await runCheckCommand(rev.check!, {
+      checkResults = await executeNamedChecks(input.resolvedChecks, {
         cwd: checkCwd,
+        isFreshWorktree: Boolean(worktreeSession),
+        worktreeRoot: worktreeSession?.worktreePath,
+        hostRepoRoot: gitRoot,
         timeoutMs: rev.checkTimeout ?? 60_000,
         signal: rev.signal,
         inheritEnv: rev.checkEnvInherit,
         baseEnv: buildCheckBaseEnv(runtime.deps.env),
         extraEnv,
+        showCheckOutput: rev.showCheckOutput,
+        quiet: policy.quiet,
+        writeErr: runtime.writeErr,
       });
     } finally {
       if (worktreeSession) {
@@ -328,14 +411,51 @@ export async function dispatch(
       );
     }
 
-    if (!policy.quiet) {
-      runtime.writeErr(
-        `[check] Outcome: ${checkResult.outcome} (exit ${checkResult.exitCode}, ${checkResult.durationMs}ms)\n`,
-      );
-    }
-    if (rev.showCheckOutput) {
-      if (checkResult.stdout) runtime.writeErr(`[check stdout]\n${checkResult.stdout}\n`);
-      if (checkResult.stderr) runtime.writeErr(`[check stderr]\n${checkResult.stderr}\n`);
+    // Fail before LLM spend when environment dependencies are missing and no real code failure occurred.
+    const hasRealFail = checkResults.some((r) => r.outcome === "fail");
+    const envMissingResults = checkResults.filter((r) => r.envMissing);
+    if (!hasRealFail && envMissingResults.length > 0) {
+      const names = envMissingResults.map((r) => r.name ?? r.command).join(", ");
+      const envMsg = `Missing check runtime dependencies in environment for: ${names}. Skipping witness calls before spend (exit 1).`;
+      runtime.writeErr(`Error: ${envMsg}\n`);
+      const checksSummary = toCheckSummaryEntries(checkResults);
+      const errEnvelope: CliEnvelope = {
+        protocol: "dissent-cli/1",
+        exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        status: "error",
+        gating: true,
+        blind: true,
+        preset: schemaState.presetMeta,
+        diff: input.diffRes.meta,
+        checks: checksSummary,
+        ...(policy.configOverrides && policy.configOverrides.length > 0
+          ? { configOverrides: policy.configOverrides }
+          : {}),
+        ledger: null,
+        error: { code: "check-env-missing", message: envMsg },
+      };
+      if (policy.saveLedger) {
+        writeAtomicJson(path.resolve(runtime.cwd, policy.saveLedger), errEnvelope);
+      }
+      if (policy.format === "json") {
+        const rendered = emitJsonEnvelope(runtime, errEnvelope);
+        return {
+          ok: false,
+          failure: {
+            exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+            envelope: errEnvelope,
+            output: rendered,
+          },
+        };
+      }
+      return {
+        ok: false,
+        failure: {
+          exitCode: EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+          envelope: errEnvelope,
+          output: envMsg,
+        },
+      };
     }
   }
 
@@ -410,7 +530,7 @@ export async function dispatch(
 
   const evidenceList: Evidence[] = [];
   if (input.kind === "review") {
-    if (checkResult) {
+    for (const checkResult of checkResults) {
       evidenceList.push(createCheckEvidence(checkResult, input.diffRes.meta.sha256));
     }
     if (input.reviewOpts.evidence) {
@@ -434,7 +554,7 @@ export async function dispatch(
     ok: true,
     value: {
       ledger,
-      checkResult,
+      checkResults: checkResults.length > 0 ? checkResults : undefined,
       evidenceList,
     },
   };

@@ -15,6 +15,20 @@
     "preset": {
       "type": "string"
     },
+    "gateQuorum": {
+      "type": "string",
+      "enum": ["any", "majority", "all"]
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "autoCheck": {
+      "type": "boolean"
+    },
     "format": {
       "type": "string",
       "enum": ["text", "json"]

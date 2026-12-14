@@ -23,6 +23,10 @@ export const RepoConfigSchema = z
     schema: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional(),
     preset: z.string().min(1).optional(),
     gateQuorum: z.enum(["any", "majority", "all"]).optional(),
+    checks: z
+      .record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/), z.string().min(1))
+      .optional(),
+    autoCheck: z.boolean().optional(),
     ignorePatterns: z.array(z.string()).optional(),
   })
   .strict();
@@ -36,6 +40,7 @@ export interface LoadedConfig {
   configPath?: string | undefined;
   isRepoConfig: boolean;
   trusted: boolean;
+  checksFromRepo?: boolean | undefined;
   configOverrides: string[];
   untrustedCapKeys: ByteLimitCapKey[];
 }
@@ -46,8 +51,12 @@ const FORBIDDEN_UNTRUSTED_KEYS: Array<keyof RepoConfig> = [
   "schema",
   "preset",
   "gateQuorum",
+  "checks",
   "ignorePatterns",
 ];
+
+// Never read from repo-local .dissentrc.json even when --trust-repo-config is passed.
+const GLOBAL_ONLY_KEYS: Array<keyof RepoConfig> = ["autoCheck"];
 
 const FAIL_ON_RANK: Record<"review-required" | "warnings" | "clear", number> = {
   "review-required": 1,
@@ -178,6 +187,7 @@ export function loadConfig(options: {
       config: globalConfig,
       isRepoConfig: false,
       trusted: true,
+      checksFromRepo: false,
       configOverrides: [],
       untrustedCapKeys: [],
     };
@@ -191,9 +201,17 @@ export function loadConfig(options: {
   const sanitized: RepoConfig = { ...globalConfig };
   const configOverrides: string[] = [];
   const untrustedCapKeys: ByteLimitCapKey[] = [];
+  let checksFromRepo = false;
 
   for (const [key, val] of Object.entries(rawConfig)) {
     if (val === undefined) continue;
+    if (isRepoConfig && GLOBAL_ONLY_KEYS.includes(key as keyof RepoConfig)) {
+      configOverrides.push(
+        `[BLOCKED] ${key} (allowed only via CLI or global ~/.config/dissent/config.json, never repo config)`,
+      );
+      continue;
+    }
+
     const isSensitive = FORBIDDEN_UNTRUSTED_KEYS.includes(key as keyof RepoConfig);
 
     if (isSensitive) {
@@ -202,6 +220,9 @@ export function loadConfig(options: {
         continue;
       } else {
         configOverrides.push(`[ALLOWED] ${key}`);
+        if (key === "checks" && isRepoConfig) {
+          checksFromRepo = true;
+        }
       }
     }
 
@@ -277,6 +298,7 @@ export function loadConfig(options: {
     configPath,
     isRepoConfig,
     trusted,
+    checksFromRepo,
     configOverrides,
     untrustedCapKeys,
   };

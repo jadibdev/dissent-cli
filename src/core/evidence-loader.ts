@@ -25,6 +25,12 @@ export function createCheckEvidence(checkResult: CheckRunResult, patchSha256?: s
   const claims: Record<string, JSONValue> = {
     command: checkResult.command,
   };
+  if (checkResult.name !== undefined) {
+    claims["name"] = checkResult.name;
+  }
+  if (checkResult.source !== undefined) {
+    claims["source"] = checkResult.source;
+  }
   if (patchSha256) {
     claims["patchSha256"] = patchSha256;
   }
@@ -36,6 +42,9 @@ export function createCheckEvidence(checkResult: CheckRunResult, patchSha256?: s
     stderr: checkResult.stderr,
     truncated: checkResult.truncated,
   };
+  if (checkResult.envMissing) {
+    details["envMissing"] = true;
+  }
   if (checkResult.error !== undefined) {
     details["error"] = checkResult.error;
   }

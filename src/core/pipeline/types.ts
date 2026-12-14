@@ -7,6 +7,7 @@ import type { LoadedSchemaResult, SchemaPreflightResult } from "../schema-loader
 import type { ModelResolverDeps, ParsedWitnessRoute } from "../models.js";
 import type { CostEstimate, ModelPricingEntry, PoolBudgets } from "../pricing.js";
 import type { CheckRunResult } from "../check-runner.js";
+import type { NamedCheckSpec } from "../auto-check.js";
 import type { ConsistencyWarning } from "../consistency.js";
 import { EXIT_CODES, type CliStatus, type ExitCode } from "../exit-codes.js";
 import { buildErrorEnvelope, type CliErrorCode } from "../errors.js";
@@ -38,7 +39,13 @@ export interface ReviewOptions {
   strictCoverage?: boolean | undefined;
   files?: string[] | undefined;
   contextMode?: "changed-files" | "diff-only" | undefined;
-  check?: string | undefined;
+  check?: string | string[] | undefined;
+  autoCheck?: boolean | undefined;
+  allowConfigChecks?: boolean | undefined;
+  repoConfig?: RepoConfig | undefined;
+  repoConfigTrusted?: boolean | undefined;
+  repoConfigChecksFromRepo?: boolean | undefined;
+  configOverrides?: string[] | undefined;
   checkCwd?: string | undefined;
   checkTimeout?: number | undefined;
   checkEnv?: string[] | undefined;
@@ -68,10 +75,7 @@ export interface ReviewOptions {
   dryRun?: boolean | undefined;
   quiet?: boolean | undefined;
   signal?: AbortSignal | undefined;
-  repoConfig?: RepoConfig | undefined;
-  repoConfigTrusted?: boolean | undefined;
   untrustedCapKeys?: ByteLimitCapKey[] | undefined;
-  configOverrides?: string[] | undefined;
 }
 
 export interface AskOptions {
@@ -113,7 +117,13 @@ export interface AdjudicateOptions {
   preset?: string | undefined;
   gateQuorum?: "any" | "majority" | "all" | undefined;
   evidence?: string[] | undefined;
-  check?: string | undefined;
+  check?: string | string[] | undefined;
+  autoCheck?: boolean | undefined;
+  allowConfigChecks?: boolean | undefined;
+  repoConfig?: RepoConfig | undefined;
+  repoConfigTrusted?: boolean | undefined;
+  repoConfigChecksFromRepo?: boolean | undefined;
+  configOverrides?: string[] | undefined;
   checkCwd?: string | undefined;
   checkTimeout?: number | undefined;
   checkEnv?: string[] | undefined;
@@ -139,6 +149,34 @@ export interface TruncatedWitnessInfo {
   reasoningTokens?: number | undefined;
   outputTokens?: number | undefined;
   maxOutputTokens: number;
+}
+
+export interface CheckSummaryEntry {
+  name: string;
+  command: string;
+  source?: "cli" | "config" | "auto-check" | undefined;
+  scriptBody?: string | undefined;
+  outcome: "pass" | "fail" | "unknown";
+  envMissing?: boolean | undefined;
+  exitCode: number | null;
+  durationMs: number;
+  truncated: boolean;
+  error?: string | undefined;
+}
+
+export function toCheckSummaryEntries(results: CheckRunResult[]): CheckSummaryEntry[] {
+  return results.map((r, i) => ({
+    name: r.name ?? `check-${i + 1}`,
+    command: r.command,
+    ...(r.source !== undefined ? { source: r.source } : {}),
+    ...(r.scriptBody !== undefined ? { scriptBody: r.scriptBody } : {}),
+    outcome: r.outcome,
+    ...(r.envMissing ? { envMissing: true } : {}),
+    exitCode: r.exitCode,
+    durationMs: r.durationMs,
+    truncated: r.truncated,
+    ...(r.error !== undefined ? { error: r.error } : {}),
+  }));
 }
 
 export interface ReviewCoverage {
@@ -187,6 +225,7 @@ export interface CliEnvelope {
   consistencyWarnings?: ConsistencyWarning[] | undefined;
   truncatedWitnesses?: TruncatedWitnessInfo[] | undefined;
   promptInjectionSuspected?: string[] | undefined;
+  checks?: CheckSummaryEntry[] | undefined;
   configOverrides?: string[] | undefined;
   usage?: Record<string, unknown> | undefined;
   ledger?: unknown;
@@ -255,6 +294,7 @@ export type ResolvedInputState =
       contextRes: LoadedContextResult;
       allBlocked: string[];
       reviewOpts: ReviewOptions;
+      resolvedChecks: NamedCheckSpec[];
       poolBudgets?: PoolBudgets | undefined;
       effectiveDiffLimitBytes: number;
       effectiveContextLimitBytes: number;
@@ -285,6 +325,7 @@ export type ResolvedInputState =
       hadExplicitNullGate: boolean;
       envelopeTruncatedDiff: boolean;
       adjudicateOpts: AdjudicateOptions;
+      resolvedChecks: NamedCheckSpec[];
     };
 
 export interface SchemaPresetState {
@@ -330,7 +371,7 @@ export interface PromptState {
 
 export interface DispatchState {
   ledger: Ledger<unknown, string>;
-  checkResult: CheckRunResult | undefined;
+  checkResults?: CheckRunResult[] | undefined;
   evidenceList: Evidence[];
 }
 

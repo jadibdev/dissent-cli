@@ -281,4 +281,94 @@ describe("adjudicate standalone handler and CLI integration (Milestone 1B)", () 
     const parsed = JSON.parse(out);
     expect(parsed.status).toBe("confirmed");
   });
+
+  it("runs repeatable named checks without short-circuiting, preserves v0.1.0 compatibility, and handles mixed fail + envMissing", async () => {
+    // 1. Saved v0.1.0-style envelope without checks array adjudicates cleanly with repeatable named checks
+    const v1EnvelopePath = path.join(tempDir, "v010-envelope.json");
+    fs.writeFileSync(
+      v1EnvelopePath,
+      JSON.stringify({
+        protocol: "dissent-cli/1",
+        exitCode: 0,
+        status: "clear",
+        gating: true,
+        blind: true,
+        diff: { sha256: "abc123", truncated: false },
+        ledger,
+      }),
+      "utf8",
+    );
+
+    const markerFile = path.join(tempDir, "second-ran.txt");
+    let out1 = "";
+    const code1 = await main(
+      [
+        "adjudicate",
+        v1EnvelopePath,
+        "--preset",
+        "code-review",
+        "--check",
+        'lint=node -e "process.exit(1)"',
+        "--check",
+        `test=node -e "require('fs').writeFileSync('second-ran.txt','ok')"`,
+        "--format",
+        "json",
+      ],
+      { cwd: tempDir, stdout: (m) => (out1 += m), stderr: () => {} },
+    );
+    expect(code1).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
+    expect(fs.existsSync(markerFile)).toBe(true);
+    const env1 = JSON.parse(out1);
+    expect(env1.checks.map((c: any) => [c.name, c.outcome])).toEqual([
+      ["lint", "fail"],
+      ["test", "pass"],
+    ]);
+
+    // 2. Mixed real fail + structural Node envMissing -> exit 4 AND checks lists envMissing row
+    fs.writeFileSync(
+      path.join(tempDir, "package.json"),
+      JSON.stringify({ devDependencies: { vitest: "^1.0.0" }, scripts: { test: "vitest run" } }),
+    );
+    let out2 = "";
+    const code2 = await main(
+      [
+        "adjudicate",
+        v1EnvelopePath,
+        "--preset",
+        "code-review",
+        "--check",
+        'cargo=node -e "process.exit(1)"',
+        "--check",
+        "unit=pnpm run test",
+        "--format",
+        "json",
+      ],
+      { cwd: tempDir, stdout: (m) => (out2 += m), stderr: () => {} },
+    );
+    expect(code2).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
+    const env2 = JSON.parse(out2);
+    expect(env2.checks.find((c: any) => c.name === "cargo")?.outcome).toBe("fail");
+    expect(env2.checks.find((c: any) => c.name === "unit")?.envMissing).toBe(true);
+
+    // 3. Only pass + envMissing -> unsuppressible exit 1 even with --no-epistemic-exit
+    let out3 = "";
+    const code3 = await main(
+      [
+        "adjudicate",
+        v1EnvelopePath,
+        "--preset",
+        "code-review",
+        "--no-epistemic-exit",
+        "--check",
+        'ok=node -e "process.exit(0)"',
+        "--check",
+        "unit=pnpm run test",
+        "--format",
+        "json",
+      ],
+      { cwd: tempDir, stdout: (m) => (out3 += m), stderr: () => {} },
+    );
+    expect(code3).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+    expect(JSON.parse(out3).status).toBe("error");
+  });
 });

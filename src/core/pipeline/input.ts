@@ -14,6 +14,15 @@ import {
   parseCheckEnvEntries,
   resolveContainedCheckCwd,
 } from "../check-runner.js";
+import {
+  createDirectoryManifestReader,
+  createReviewedManifestReader,
+  detectAutoChecks,
+  formatCheckSpecDisplay,
+  normalizeCheckSpecs,
+  resolveChecksToRun,
+  type NamedCheckSpec,
+} from "../auto-check.js";
 import { resolveRunOutcome, EXIT_CODES } from "../exit-codes.js";
 import { CliError } from "../errors.js";
 import { scanContentForSecrets, type SecretContentFinding } from "../secrets-filter.js";
@@ -177,7 +186,44 @@ export async function resolveInput(
       );
     }
 
-    if (rev.check) {
+    const hasExplicitCliChecks = Boolean(
+      rev.check && (typeof rev.check === "string" ? rev.check.trim() : rev.check.length > 0),
+    );
+    if (hasExplicitCliChecks && rev.autoCheck === true) {
+      return fail(
+        runtime,
+        "Error: Cannot combine explicit --check with --auto-check; pass --check alone or --auto-check alone.\n",
+        "Cannot combine --check and --auto-check",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+    try {
+      normalizeCheckSpecs(rev.check);
+    } catch (err) {
+      return fail(
+        runtime,
+        `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+        err instanceof Error ? err.message : "Invalid check specification",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+
+    const autoCheckEnabled =
+      rev.autoCheck === true || (rev.autoCheck !== false && rev.repoConfig?.autoCheck === true);
+    const hasActiveConfigChecks = Boolean(
+      rev.allowConfigChecks !== false &&
+      rev.repoConfig?.checks &&
+      Object.keys(rev.repoConfig.checks).length > 0 &&
+      (rev.repoConfigChecksFromRepo === false || autoCheckEnabled),
+    );
+    const willPotentiallyRunChecks =
+      hasExplicitCliChecks ||
+      hasActiveConfigChecks ||
+      (rev.allowConfigChecks !== false && autoCheckEnabled);
+
+    if (willPotentiallyRunChecks) {
       const gitRoot = resolveGitRoot(runtime.cwd);
       if ((rev.pr || rev.patchFile || rev.stdin) && !rev.worktree) {
         return fail(
@@ -491,6 +537,55 @@ export async function resolveInput(
       );
     }
 
+    let resolvedChecks: NamedCheckSpec[] = [];
+    try {
+      const gitRoot = resolveGitRoot(runtime.cwd);
+      const checkExecDir = rev.checkCwd
+        ? resolveContainedCheckCwd(gitRoot, runtime.cwd, rev.checkCwd)
+        : gitRoot;
+      const resolution = resolveChecksToRun({
+        cliChecks: rev.check,
+        cliAutoCheck: rev.autoCheck,
+        configChecks: rev.repoConfig?.checks,
+        configChecksFromRepo: rev.repoConfigChecksFromRepo,
+        globalAutoCheck: rev.repoConfig?.autoCheck,
+        allowConfigChecks: rev.allowConfigChecks,
+        detect: () => {
+          const reader = createReviewedManifestReader({
+            gitRoot,
+            executionDir: checkExecDir,
+            staged: rev.staged,
+            base: rev.base,
+            pr: rev.pr,
+            prHeadSha: diffRes.meta.head,
+            patchText: rev.patchFile || rev.stdin ? diffRes.rawPatchText : undefined,
+          });
+          try {
+            return detectAutoChecks(reader);
+          } finally {
+            reader.cleanup?.();
+          }
+        },
+      });
+      resolvedChecks = resolution.checks;
+      if (resolution.repoChecksIgnoredNotice) {
+        appendConfigOverride(policy, runtime, resolution.repoChecksIgnoredNotice);
+      }
+      if (!policy.quiet && resolvedChecks.some((c) => c.source === "auto-check")) {
+        runtime.writeErr(
+          `[auto-check] Detected: ${resolvedChecks.map(formatCheckSpecDisplay).join(" | ")}\n`,
+        );
+      }
+    } catch (err) {
+      return fail(
+        runtime,
+        `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+        err instanceof Error ? err.message : "Check resolution error",
+        EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+        "invalid-argument",
+      );
+    }
+
     return {
       ok: true,
       value: {
@@ -499,6 +594,7 @@ export async function resolveInput(
         contextRes,
         allBlocked,
         reviewOpts: rev,
+        resolvedChecks,
         poolBudgets,
         effectiveDiffLimitBytes,
         effectiveContextLimitBytes,
@@ -678,7 +774,52 @@ export async function resolveInput(
 
   // mode === "adjudicate"
   const adj = options as AdjudicateOptions;
-  if (adj.requireOfflineReceipt && adj.check) {
+  let adjChecks: NamedCheckSpec[] = [];
+  try {
+    const gitRoot = resolveGitRoot(runtime.cwd);
+    const checkExecDir = adj.checkCwd
+      ? resolveContainedCheckCwd(gitRoot, runtime.cwd, adj.checkCwd)
+      : gitRoot;
+    if (adj.checkEnv) parseCheckEnvEntries(adj.checkEnv);
+    if (
+      adj.checkTimeout !== undefined &&
+      (typeof adj.checkTimeout !== "number" ||
+        !Number.isSafeInteger(adj.checkTimeout) ||
+        adj.checkTimeout <= 0)
+    ) {
+      throw new Error(
+        `Invalid --check-timeout '${String(adj.checkTimeout)}': expected a positive integer.`,
+      );
+    }
+    const resolution = resolveChecksToRun({
+      cliChecks: adj.check,
+      cliAutoCheck: adj.autoCheck,
+      configChecks: adj.repoConfig?.checks,
+      configChecksFromRepo: adj.repoConfigChecksFromRepo,
+      globalAutoCheck: adj.repoConfig?.autoCheck,
+      allowConfigChecks: adj.allowConfigChecks,
+      detect: () => detectAutoChecks(createDirectoryManifestReader(checkExecDir, gitRoot)),
+    });
+    adjChecks = resolution.checks;
+    if (resolution.repoChecksIgnoredNotice) {
+      appendConfigOverride(policy, runtime, resolution.repoChecksIgnoredNotice);
+    }
+    if (!policy.quiet && adjChecks.some((c) => c.source === "auto-check")) {
+      runtime.writeErr(
+        `[auto-check] Detected: ${adjChecks.map(formatCheckSpecDisplay).join(" | ")}\n`,
+      );
+    }
+  } catch (err) {
+    return fail(
+      runtime,
+      `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+      err instanceof Error ? err.message : "Invalid check options",
+      EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR,
+      "invalid-argument",
+    );
+  }
+
+  if (adj.requireOfflineReceipt && adjChecks.length > 0) {
     return fail(
       runtime,
       "Error: Cannot use --require-offline-receipt with local --check (local checks do not mint offline-verification-v1 receipts).\n",
@@ -767,6 +908,7 @@ export async function resolveInput(
       hadExplicitNullGate,
       envelopeTruncatedDiff,
       adjudicateOpts: adj,
+      resolvedChecks: adjChecks,
     },
   };
 }

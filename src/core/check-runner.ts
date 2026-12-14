@@ -265,8 +265,12 @@ function isMissingWindowsCommand(command: string, cwd: string, env: NodeJS.Proce
 }
 
 export interface CheckRunResult {
+  name?: string | undefined;
+  source?: "cli" | "config" | "auto-check" | undefined;
+  scriptBody?: string | undefined;
   command: string;
   outcome: "pass" | "fail" | "unknown";
+  envMissing?: boolean | undefined;
   exitCode: number | null;
   durationMs: number;
   stdout: string;
@@ -277,11 +281,183 @@ export interface CheckRunResult {
 
 export interface RunCheckOptions {
   cwd?: string | undefined;
+  name?: string | undefined;
+  source?: "cli" | "config" | "auto-check" | undefined;
+  stack?: "node" | "python" | "rust" | "go" | undefined;
+  scriptBody?: string | undefined;
+  isFreshWorktree?: boolean | undefined;
+  worktreeRoot?: string | undefined;
+  hostRepoRoot?: string | undefined;
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
   inheritEnv?: boolean | undefined;
   baseEnv?: NodeJS.ProcessEnv | undefined;
   extraEnv?: Record<string, string> | undefined;
+}
+
+const NODE_LOCKFILES = [
+  "pnpm-lock.yaml",
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "bun.lockb",
+  "bun.lock",
+];
+const NODE_RUNNER_RE =
+  /^(?:pnpm|npm|yarn|bun|npx|pnpx|bunx|vitest|jest|mocha|tsc|tsx|eslint|biome|prettier)(?:\.(?:cmd|exe|bat))?$/i;
+
+const TOOLCHAIN_BINARIES = new Set([
+  "npm",
+  "pnpm",
+  "yarn",
+  "bun",
+  "npx",
+  "pnpx",
+  "bunx",
+  "pytest",
+  "python",
+  "python3",
+  "py",
+  "cargo",
+  "go",
+  "vitest",
+  "jest",
+  "tsc",
+  "eslint",
+]);
+
+function isBareToolchainBinary(command: string): boolean {
+  const token = extractPrimaryCommandToken(command);
+  if (!token || token.includes("/") || token.includes("\\") || token.includes(":")) {
+    return false;
+  }
+  return TOOLCHAIN_BINARIES.has(token.toLowerCase().replace(/\.(?:cmd|exe|bat)$/, ""));
+}
+
+function extractPrimaryCommandToken(command: string): string {
+  // Skip leading POSIX KEY=VAL assignments when inspecting command executable
+  let rest = command.trim();
+  while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/.test(rest)) {
+    rest = rest.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/, "");
+  }
+  const m = rest.match(/^(?:"([^"]+)"|'([^']+)'|([^\s&|<>()]+))/);
+  return m?.[1] ?? m?.[2] ?? m?.[3] ?? "";
+}
+
+function hasAnyPkgDependencies(pkgJsonPath: string): boolean {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as Record<string, unknown>;
+    for (const field of [
+      "dependencies",
+      "devDependencies",
+      "optionalDependencies",
+      "peerDependencies",
+    ]) {
+      const obj = parsed[field];
+      if (obj && typeof obj === "object" && !Array.isArray(obj) && Object.keys(obj).length > 0) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore malformed package.json
+  }
+  return false;
+}
+
+function dirHasAnyVenv(dir: string): boolean {
+  for (const name of [".venv", "venv"]) {
+    const p = path.join(dir, name);
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isDirectory()) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+/**
+ * Classifies missing environment dependencies strictly from structural filesystem facts
+ * (never from command stderr, which broken code under review can also emit).
+ */
+export function detectStructuralEnvMissing(
+  command: string,
+  cwd: string,
+  options: Pick<RunCheckOptions, "stack" | "isFreshWorktree" | "worktreeRoot" | "hostRepoRoot">,
+): string | undefined {
+  const firstToken = extractPrimaryCommandToken(command);
+  const baseToken = path.basename(firstToken);
+  const isNodeCheck =
+    options.stack === "node" ||
+    NODE_RUNNER_RE.test(baseToken) ||
+    /(?:^|[\\/])node_modules(?:[\\/]|$)/i.test(firstToken);
+
+  if (isNodeCheck) {
+    const boundDir = path.resolve(options.worktreeRoot ?? options.hostRepoRoot ?? cwd);
+    let curr = path.resolve(cwd);
+    let foundNodeModules = false;
+    let foundYarnPnp = false;
+    let foundLockfile = false;
+    let foundPkgWithDeps = false;
+
+    while (true) {
+      const nmPath = path.join(curr, "node_modules");
+      try {
+        if (fs.existsSync(nmPath) && fs.statSync(nmPath).isDirectory()) {
+          foundNodeModules = true;
+        }
+      } catch {
+        // ignore
+      }
+      if (
+        fs.existsSync(path.join(curr, ".pnp.cjs")) ||
+        fs.existsSync(path.join(curr, ".pnp.mjs"))
+      ) {
+        foundYarnPnp = true;
+      }
+      if (NODE_LOCKFILES.some((lf) => fs.existsSync(path.join(curr, lf)))) {
+        foundLockfile = true;
+      }
+      const pkgPath = path.join(curr, "package.json");
+      if (!foundPkgWithDeps && fs.existsSync(pkgPath) && hasAnyPkgDependencies(pkgPath)) {
+        foundPkgWithDeps = true;
+      }
+      if (curr === boundDir) break;
+      const rel = path.relative(boundDir, curr);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) break;
+      const parent = path.dirname(curr);
+      if (parent === curr) break;
+      curr = parent;
+    }
+
+    if (!foundYarnPnp && !foundNodeModules && (foundPkgWithDeps || foundLockfile)) {
+      return `Environment dependencies missing: node_modules is not present in '${cwd}' (manifest declares dependencies or lockfile). Skipping Node check instead of reporting a false code failure.`;
+    }
+  }
+
+  const isPythonCheck =
+    options.stack === "python" ||
+    /^pytest(?:\.(?:cmd|exe|bat))?$/i.test(baseToken) ||
+    (/(?:^|[\\/])python(?:\d+(?:\.\d+)?)?(?:\.exe)?$/i.test(baseToken) &&
+      /\bpytest\b/i.test(command));
+
+  if (isPythonCheck && options.isFreshWorktree && options.hostRepoRoot) {
+    const hostRoot = path.resolve(options.hostRepoRoot);
+    const wtRoot = path.resolve(options.worktreeRoot ?? cwd);
+    const relCwd = path.relative(wtRoot, path.resolve(cwd));
+    const hostCwd =
+      relCwd && !relCwd.startsWith("..") && !path.isAbsolute(relCwd)
+        ? path.join(hostRoot, relCwd)
+        : hostRoot;
+
+    const hostHasVenv = dirHasAnyVenv(hostRoot) || dirHasAnyVenv(hostCwd);
+    const wtHasVenv = dirHasAnyVenv(wtRoot) || dirHasAnyVenv(path.resolve(cwd));
+    if (hostHasVenv && !wtHasVenv) {
+      return `Environment dependencies missing: Python virtual environment (.venv/venv) exists on host repo but is absent in isolated worktree '${wtRoot}'. Skipping Python check instead of reporting a false code failure.`;
+    }
+  }
+
+  return undefined;
 }
 
 export async function runCheckCommand(
@@ -291,14 +467,15 @@ export async function runCheckCommand(
   const start = Date.now();
   const cwd = options.cwd ?? process.cwd();
   const timeoutMs = options.timeoutMs ?? 60_000;
-  const env = buildSafeChildEnv({
-    inherit: options.inheritEnv,
-    baseEnv: options.baseEnv,
-    extraEnv: options.extraEnv,
+  const withMeta = (res: CheckRunResult): CheckRunResult => ({
+    ...(options.name !== undefined ? { name: options.name } : {}),
+    ...(options.source !== undefined ? { source: options.source } : {}),
+    ...(options.scriptBody !== undefined ? { scriptBody: options.scriptBody } : {}),
+    ...res,
   });
 
   if (options.signal?.aborted) {
-    return {
+    return withMeta({
       command,
       outcome: "unknown",
       exitCode: null,
@@ -307,10 +484,32 @@ export async function runCheckCommand(
       stderr: "[Aborted before start]",
       truncated: false,
       error: "Check command aborted",
-    };
+    });
   }
 
-  return new Promise((resolve) => {
+  const envMissingReason = detectStructuralEnvMissing(command, cwd, options);
+  if (envMissingReason) {
+    return withMeta({
+      command,
+      outcome: "unknown",
+      envMissing: true,
+      exitCode: null,
+      durationMs: 0,
+      stdout: "",
+      stderr: envMissingReason,
+      truncated: false,
+      error: envMissingReason,
+    });
+  }
+
+  const env = buildSafeChildEnv({
+    inherit: options.inheritEnv,
+    baseEnv: options.baseEnv,
+    extraEnv: options.extraEnv,
+  });
+
+  return new Promise((rawResolve) => {
+    const resolve = (res: CheckRunResult) => rawResolve(withMeta(res));
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let totalCapturedBytes = 0;
@@ -446,15 +645,17 @@ export async function runCheckCommand(
         stdout.length === 0 &&
         isMissingWindowsCommand(command, cwd, env);
       if (code === 127 || code === 9009 || missingWinCmd) {
+        const missingToolchain = isBareToolchainBinary(command);
         resolve({
           command,
           outcome: "unknown",
+          ...(missingToolchain ? { envMissing: true } : {}),
           exitCode: code,
           durationMs,
           stdout,
           stderr: stderr || "Command not found",
           truncated,
-          error: "Command not found",
+          error: missingToolchain ? "Toolchain command not found on PATH" : "Command not found",
         });
         return;
       }

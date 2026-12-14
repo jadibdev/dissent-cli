@@ -203,6 +203,7 @@ export async function preflightBudget(
             estimate,
             strictCoverage: schemaState.strictCoverage,
             maxOutputTokens: policy.maxOutputTokens,
+            wouldRunChecks: input.resolvedChecks,
             configOverrides: policy.configOverrides,
           }
         : {

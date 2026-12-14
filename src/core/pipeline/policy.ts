@@ -198,6 +198,8 @@ export function resolvePolicy(
   }
   runtime.format = rawFormat as "text" | "json";
   runtime.gating = true;
+  const adjConfigOverrides = adj.configOverrides ? [...adj.configOverrides] : undefined;
+  runtime.configOverrides = adjConfigOverrides;
 
   return {
     ok: true,
@@ -224,7 +226,7 @@ export function resolvePolicy(
       worktree: false,
       saveLedger: undefined,
       requireOfflineReceipt: Boolean(adj.requireOfflineReceipt),
-      configOverrides: undefined,
+      configOverrides: adjConfigOverrides,
     },
   };
 }

@@ -4,6 +4,8 @@ export type CliErrorCode =
   | "invalid-argument"
   | "mutually-exclusive-target"
   | "check-target-unsafe"
+  | "check-env-missing"
+  | "auto-check-mismatch"
   | "diff-load-error"
   | "empty-diff"
   | "preset-error"

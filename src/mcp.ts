@@ -49,6 +49,7 @@ export interface McpServerOptions {
   allowChecks?: string[] | undefined;
   allowClientEvidence?: boolean | undefined;
   timeout?: number | undefined;
+  homeDir?: string | undefined;
   stderr?: ((msg: string) => void) | undefined;
   reviewDeps?: CommonHandlerDeps | undefined;
 }
@@ -268,6 +269,10 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
           .string()
           .optional()
           .describe("Local check command to execute (must match exact --allow-check entry)"),
+        checks: z
+          .array(z.string())
+          .optional()
+          .describe("Local check commands to execute (each must match exact --allow-check entry)"),
         includeLedger: z.boolean().optional().default(false),
       },
       outputSchema: {
@@ -296,10 +301,13 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
             validatePathInWorkspaces(path.resolve(targetRepo, f), workspaces);
           }
         }
-        if (args.check && !allowChecks.has(args.check)) {
-          throw new Error(
-            `Check command '${args.check}' is not in the server allowlist. Allowed checks: ${Array.from(allowChecks).join(", ") || "(none)"}`,
-          );
+        const requestedChecks = [...(args.check ? [args.check] : []), ...(args.checks ?? [])];
+        for (const cmd of requestedChecks) {
+          if (!allowChecks.has(cmd)) {
+            throw new Error(
+              `Check command '${cmd}' is not in the server allowlist. Allowed checks: ${Array.from(allowChecks).join(", ") || "(none)"}`,
+            );
+          }
         }
         if (args.jsonSchema !== undefined) {
           inlineSchemaStr = validateInlineMcpJsonSchema(args.jsonSchema);
@@ -313,7 +321,17 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
         };
       }
 
-      const loaded = loadConfig({ cwd: targetRepo, trustRepoConfig: false });
+      const loaded = loadConfig({
+        cwd: targetRepo,
+        homeDir: options.homeDir,
+        trustRepoConfig: false,
+      });
+      const {
+        checks: _ignoredChecks,
+        autoCheck: _ignoredAutoCheck,
+        ...mcpSafeConfig
+      } = loaded.config;
+      const requestedChecks = [...(args.check ? [args.check] : []), ...(args.checks ?? [])];
       const { signal, cleanup } = linkAbortSignals(extra?.signal, defaultTimeout);
 
       let stdoutText = "";
@@ -323,7 +341,7 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
           staged: args.target === "staged",
           base: args.target === "base" ? args.base : undefined,
           pr: args.pr,
-          worktree: Boolean(args.pr && args.check),
+          worktree: Boolean(args.pr && requestedChecks.length > 0),
           preset: args.preset,
           option: args.option,
           schema: inlineSchemaStr,
@@ -332,11 +350,12 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
           noNoiseReduction: args.noNoiseReduction,
           models: args.models,
           authorModel: args.authorModel,
-          check: args.check,
+          check: requestedChecks.length > 0 ? requestedChecks : undefined,
+          allowConfigChecks: false,
           timeout: defaultTimeout,
           format: "text",
           signal,
-          repoConfig: loaded.config,
+          repoConfig: mcpSafeConfig,
           repoConfigTrusted: loaded.trusted,
           untrustedCapKeys: loaded.untrustedCapKeys,
           configOverrides: loaded.configOverrides,
@@ -483,7 +502,11 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
         };
       }
 
-      const loaded = loadConfig({ cwd: targetRepo, trustRepoConfig: false });
+      const loaded = loadConfig({
+        cwd: targetRepo,
+        homeDir: options.homeDir,
+        trustRepoConfig: false,
+      });
       const { signal, cleanup } = linkAbortSignals(extra?.signal, defaultTimeout);
 
       let stdoutText = "";
@@ -585,6 +608,10 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
           .string()
           .optional()
           .describe("Local check command to execute (must match exact --allow-check entry)"),
+        checks: z
+          .array(z.string())
+          .optional()
+          .describe("Local check commands to execute (each must match exact --allow-check entry)"),
         checkCwd: z
           .string()
           .optional()
@@ -631,16 +658,19 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
         };
       }
 
-      if (args.check && !allowChecks.has(args.check)) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Check command '${args.check}' is not in the server allowlist. Allowed checks: ${Array.from(allowChecks).join(", ") || "(none)"}`,
-            },
-          ],
-        };
+      const adjRequestedChecks = [...(args.check ? [args.check] : []), ...(args.checks ?? [])];
+      for (const cmd of adjRequestedChecks) {
+        if (!allowChecks.has(cmd)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Check command '${cmd}' is not in the server allowlist. Allowed checks: ${Array.from(allowChecks).join(", ") || "(none)"}`,
+              },
+            ],
+          };
+        }
       }
 
       const result = await adjudicateStoredRun({
@@ -658,7 +688,7 @@ export function createDissentMcpServer(options: McpServerOptions = {}): {
         repoPath: stored.repoPath,
         evidence: args.evidence as Evidence[] | undefined,
         allowClientEvidence,
-        check: args.check,
+        checks: adjRequestedChecks.length > 0 ? adjRequestedChecks : undefined,
         checkCwd: args.checkCwd,
         escalateOnReview: args.escalateOnReview,
         timeoutMs: defaultTimeout,

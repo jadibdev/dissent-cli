@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
 import { formatLedger, type Evidence, type Ledger, type Adjudication } from "dissent";
 import { loadDiff, resolveGitRoot } from "./context-loader.js";
-import { runCheckCommand, parseCheckEnvEntries, resolveContainedCheckCwd } from "./check-runner.js";
+import {
+  parseCheckEnvEntries,
+  resolveContainedCheckCwd,
+  type CheckRunResult,
+} from "./check-runner.js";
+import { normalizeCheckSpecs } from "./auto-check.js";
 import { createIsolatedWorktree, type WorktreeSession } from "./worktree.js";
 import { createCheckEvidence } from "./evidence-loader.js";
 import {
@@ -11,7 +16,9 @@ import {
   type ExitCode,
 } from "./exit-codes.js";
 import {
+  buildCheckBaseEnv,
   createPipelineRuntime,
+  toCheckSummaryEntries,
   type AdjudicateOptions,
   type AskOptions,
   type CommonHandlerDeps,
@@ -25,10 +32,10 @@ import { resolveSchemaPresetForAdjudication, resolveSchemaPreset } from "./pipel
 import { resolveRoutes } from "./pipeline/routes.js";
 import { preflightBudget } from "./pipeline/budget.js";
 import { buildPrompt } from "./pipeline/prompt.js";
-import { dispatch } from "./pipeline/dispatch.js";
+import { dispatch, executeNamedChecks } from "./pipeline/dispatch.js";
 import { analyze } from "./pipeline/analyze.js";
 import { runAdjudicationStage } from "./pipeline/adjudicate.js";
-import { serialize } from "./pipeline/serialize.js";
+import { formatChecksSection, serialize } from "./pipeline/serialize.js";
 import { computePoolBudgets, type PoolBudgets } from "./pricing.js";
 
 export type {
@@ -212,7 +219,8 @@ export interface StoredRunAdjudicationInput {
   repoPath: string;
   evidence?: Evidence[] | undefined;
   allowClientEvidence?: boolean | undefined;
-  check?: string | undefined;
+  check?: string | string[] | undefined;
+  checks?: string[] | undefined;
   checkCwd?: string | undefined;
   checkTimeout?: number | undefined;
   checkEnv?: string[] | undefined;
@@ -315,12 +323,18 @@ export async function adjudicateStoredRun(
 
   const evidenceList: Evidence[] = [...(input.evidence ?? [])];
   let serverExecutedCheck = false;
-  if (input.check) {
+  let checkResults: CheckRunResult[] = [];
+  const rawCheckList = [
+    ...(Array.isArray(input.check) ? input.check : input.check ? [input.check] : []),
+    ...(input.checks ?? []),
+  ];
+  if (rawCheckList.length > 0) {
     let wt: WorktreeSession | undefined;
     try {
+      const specs = normalizeCheckSpecs(rawCheckList);
+      const gitRoot = resolveGitRoot(input.repoPath);
       let effectiveCwd = input.repoPath;
       if (input.target === "base" || input.target === "pr" || input.target === "patch") {
-        const gitRoot = resolveGitRoot(input.repoPath);
         wt = await createIsolatedWorktree({
           cwd: gitRoot,
           baseRef: input.base,
@@ -346,19 +360,27 @@ export async function adjudicateStoredRun(
       }
 
       if (input.checkCwd) {
-        const boundaryRoot = wt ? effectiveCwd : resolveGitRoot(input.repoPath);
+        const boundaryRoot = wt ? effectiveCwd : gitRoot;
         effectiveCwd = resolveContainedCheckCwd(boundaryRoot, effectiveCwd, input.checkCwd);
       }
 
       const extraEnv = parseCheckEnvEntries(input.checkEnv);
-      const checkRes = await runCheckCommand(input.check, {
+      checkResults = await executeNamedChecks(specs, {
         cwd: effectiveCwd,
+        isFreshWorktree: Boolean(wt),
+        worktreeRoot: wt?.worktreePath,
+        hostRepoRoot: gitRoot,
         timeoutMs: input.checkTimeout ?? input.timeoutMs ?? 120_000,
         signal: input.signal,
-        extraEnv,
         inheritEnv: input.checkEnvInherit,
+        baseEnv: buildCheckBaseEnv(undefined),
+        extraEnv,
+        quiet: false,
+        writeErr: input.stderr ?? (() => {}),
       });
-      evidenceList.push(createCheckEvidence(checkRes, input.diffSha));
+      for (const checkRes of checkResults) {
+        evidenceList.push(createCheckEvidence(checkRes, input.diffSha));
+      }
       serverExecutedCheck = true;
     } catch (err) {
       return {
@@ -427,6 +449,7 @@ export async function adjudicateStoredRun(
   }
 
   const adj = adjRes.value.adjudicationResult!;
+  const checkEnvMissing = checkResults.some((r) => r.envMissing);
   let { status, exitCode } = computeStatusAndExitCode({
     gating: true,
     answeredCount: input.ledger.quorum.answered,
@@ -435,6 +458,7 @@ export async function adjudicateStoredRun(
     adjudicationVerdict: adj.verdict,
     truncatedDiff: Boolean(input.truncated),
     verdictGateBlocked: analyzeRes.value.gateEnvelope?.blocked ?? false,
+    checkEnvMissing,
   });
 
   // Client-supplied evidence / structural receipts are non-gating
@@ -453,6 +477,7 @@ export async function adjudicateStoredRun(
       "\n\n> Note: Client-supplied evidence (including structural offline receipts) is non-gating until signed sandboxes exist; a server-executed allowlisted check is required for exit 0 clearance.";
   }
 
+  const checksSummary = checkResults.length > 0 ? toCheckSummaryEntries(checkResults) : undefined;
   const reply =
     `### Dissent Adjudication Report\n\n` +
     `- **Verdict:** ${effectiveVerdict.toUpperCase()}\n` +
@@ -461,6 +486,7 @@ export async function adjudicateStoredRun(
     `- **Settlements (${adj.settlements.length}):** ${adj.settlements.map((s) => s.path).join(", ") || "none"}\n` +
     `- **Conflicts (${adj.conflicts.length}):** ${adj.conflicts.map((c) => c.path).join(", ") || "none"}\n\n` +
     formatLedger(input.ledger, { adjudication: adj }) +
+    formatChecksSection(checksSummary) +
     nonGatingNote;
 
   return {

@@ -54,6 +54,7 @@ export interface ComputeExitCodeOptions {
   unanimousContextInsufficient?: boolean | undefined;
   truncatedDiff?: boolean | undefined;
   verdictGateBlocked?: boolean | undefined;
+  checkEnvMissing?: boolean | undefined;
 }
 
 export function resolveRunOutcome(
@@ -132,6 +133,11 @@ export function computeStatusAndExitCode(opts: ComputeExitCodeOptions): {
   // 5. Preset verdict gate (NEVER suppressed by --no-epistemic-exit; beats answered=1, uncertain, and confirmed)
   if (opts.verdictGateBlocked) {
     return resolveRunOutcome({ kind: "blocked" }, opts);
+  }
+
+  // 5b. Missing check runtime dependencies (never exit 0 or false exit 4; unsuppressible exit 1)
+  if (opts.checkEnvMissing) {
+    return resolveRunOutcome({ kind: "input-error" }, opts);
   }
 
   // 6. Reliable quorum collapsed: all answering witnesses contradicted themselves -> review-required (2),

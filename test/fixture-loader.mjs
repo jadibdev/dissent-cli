@@ -26,6 +26,18 @@ globalThis.fetch = async function fixtureFetch(input, init = {}) {
     throw new Error(`Unexpected network fetch during hermetic test: ${url}`);
   }
 
+  const fixtures = loadFixtures();
+  if (!fixtures) {
+    throw new Error(`DISSENT_CLI_FIXTURES not configured for fetch: ${url}`);
+  }
+
+  if (url.endsWith("/v1/models") || url.includes("/v1/models?")) {
+    return new Response(JSON.stringify(fixtures.gatewayModels ?? { data: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
   const reqHeaders =
     init?.headers ?? (typeof input === "object" && "headers" in input ? input.headers : undefined);
   const modelId = getHeader(reqHeaders, "ai-language-model-id") ?? "unknown";
@@ -33,11 +45,6 @@ globalThis.fetch = async function fixtureFetch(input, init = {}) {
 
   if (capturePath) {
     fs.appendFileSync(capturePath, JSON.stringify({ url, modelId, body: bodyStr }) + "\n", "utf8");
-  }
-
-  const fixtures = loadFixtures();
-  if (!fixtures) {
-    throw new Error(`DISSENT_CLI_FIXTURES not configured for fetch: ${url}`);
   }
 
   if (fixtures.delayMs && fixtures.delayMs > 0) {

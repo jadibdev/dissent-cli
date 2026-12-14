@@ -189,4 +189,28 @@ describe("exit-codes.ts", () => {
     expect(confirmedBlocked.status).toBe("blocked");
     expect(confirmedBlocked.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
   });
+
+  it("maps checkEnvMissing to unsuppressible exit 1 while preserving exit 4 when rejected beats it", () => {
+    const envOnly = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 2,
+      totalWitnesses: 2,
+      adjudicationVerdict: "uncertain",
+      checkEnvMissing: true,
+      noEpistemicExit: true,
+    });
+    expect(envOnly.status).toBe("error");
+    expect(envOnly.exitCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+
+    const mixedFailAndEnv = computeStatusAndExitCode({
+      gating: true,
+      answeredCount: 2,
+      totalWitnesses: 2,
+      adjudicationVerdict: "rejected",
+      checkEnvMissing: true,
+      noEpistemicExit: true,
+    });
+    expect(mixedFailAndEnv.status).toBe("rejected");
+    expect(mixedFailAndEnv.exitCode).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
+  });
 });

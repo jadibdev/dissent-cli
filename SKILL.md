@@ -19,8 +19,9 @@ Use `dissent-cli` to obtain multi-model consensus, detect critical regressions o
    - Always provide at least 3 independent witnesses (or use the verified default pool).
 
 3. **Check & Worktree Safety:**
-   - For working tree reviews, pass `--check "<test-or-lint-command>"` to deterministically adjudicate findings.
-   - For PR diffs (`--pr <number>`), `--base <ref>` on a dirty tree, or patches, pass `--worktree` with `--check` so checks execute inside an isolated git worktree rather than dirtying the host workspace.
+   - For working tree reviews, pass repeatable `--check "<cmd>"` (with optional `name=cmd` label) or opt-in `--auto-check` (auto-detects Node `typecheck`/`lint`/`test`, `pytest`, `cargo test`, `go test ./...`; preview first with `--auto-check --dry-run`) to deterministically adjudicate findings (`CliEnvelope.checks`).
+   - Do **not** run `--auto-check` on untrusted local clones or fork PRs in CI without auditing the reviewed revision's scripts first. Missing `node_modules` or `.venv` in fresh `--worktree` checkouts fails cleanly as `env-missing` (exit `1` before LLM spend, never false exit `4`) unless a real check fails (`4`).
+   - For PR diffs (`--pr <number>`), `--base <ref>` on a dirty tree, or patches, pass `--worktree` with `--check` / `--auto-check` so checks execute inside an isolated git worktree rather than dirtying the host workspace.
 
 4. **Semantic Exit Codes & Partial-Review Honesty (Precedence: 1 -> 130/143 -> 3 -> 4 -> 2 -> 0):**
    - **`0`**: `clear`, `warnings`, `confirmed`, or `non-gating` (`ask`). Unreachable when `reviewCoverage.partial` is `true` unless `--no-epistemic-exit` is passed.
@@ -47,8 +48,9 @@ Use `dissent-cli` to obtain multi-model consensus, detect critical regressions o
 # Review uncommitted changes against default multi-model pool
 dissent-cli review
 
-# Review changes with deterministic test verification check
-dissent-cli review --check "pnpm test"
+# Review changes with repeatable named checks or opt-in stack auto-detection
+dissent-cli review --check "typecheck=pnpm typecheck" --check "test=pnpm test"
+dissent-cli review --auto-check --dry-run
 
 # Review GitHub PR with isolated worktree check
 dissent-cli review --pr 123 --worktree --check "pnpm test"

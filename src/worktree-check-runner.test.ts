@@ -9,6 +9,7 @@ import { main } from "./cli-app.js";
 import { runCheckCommand, buildSafeChildEnv } from "./core/check-runner.js";
 import { loadContext } from "./core/context-loader.js";
 import { createIsolatedWorktree, fetchPrHeadRef } from "./core/worktree.js";
+import { createPipelineRuntime, dispatch } from "./core/run-pipeline.js";
 import { EXIT_CODES } from "./core/exit-codes.js";
 
 function initGitRepo(dir: string): void {
@@ -396,5 +397,402 @@ describe("6-target worktrees, check runner, containment & signal partial flush",
     expect(saved.exitCode).toBe(143);
     expect(emitted.status).toBe("interrupted");
     expect(saved.ledger?.witnesses?.fast?.status).toBe("answered");
+  });
+
+  it("detects structural envMissing for Node/Python worktrees, skips Yarn PnP, and never downgrades code stderr failures", async () => {
+    // 1. Fresh worktree with devDependencies only and no node_modules -> envMissing: true, never spawned
+    const pkgDir = path.join(tmpDir, "node-wt");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, "package.json"),
+      JSON.stringify({ devDependencies: { vitest: "^2.0.0" }, scripts: { test: "vitest run" } }),
+    );
+    const nodeMissing = await runCheckCommand("pnpm run test", {
+      cwd: pkgDir,
+      name: "test",
+      source: "auto-check",
+      stack: "node",
+      isFreshWorktree: true,
+      worktreeRoot: pkgDir,
+    });
+    expect(nodeMissing.outcome).toBe("unknown");
+    expect(nodeMissing.envMissing).toBe(true);
+    expect(nodeMissing.exitCode).toBeNull();
+
+    // 2. Lockfile-only directory without node_modules -> envMissing: true (even on host checkout)
+    const lockOnlyDir = path.join(tmpDir, "lock-only");
+    fs.mkdirSync(lockOnlyDir, { recursive: true });
+    fs.writeFileSync(path.join(lockOnlyDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    fs.writeFileSync(path.join(lockOnlyDir, "package.json"), JSON.stringify({ name: "demo" }));
+    const lockMissing = await runCheckCommand("pnpm run test", {
+      cwd: lockOnlyDir,
+      hostRepoRoot: lockOnlyDir,
+    });
+    expect(lockMissing.outcome).toBe("unknown");
+    expect(lockMissing.envMissing).toBe(true);
+
+    // 3. Yarn Plug'n'Play (.pnp.cjs) has no node_modules by design -> NOT flagged as envMissing
+    const pnpDir = path.join(tmpDir, "yarn-pnp");
+    fs.mkdirSync(pnpDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pnpDir, "package.json"),
+      JSON.stringify({ devDependencies: { jest: "^29.0.0" } }),
+    );
+    fs.writeFileSync(path.join(pnpDir, ".pnp.cjs"), "// yarn pnp");
+    const pnpRes = await runCheckCommand('node -e "process.exit(0)"', {
+      cwd: pnpDir,
+      stack: "node",
+      isFreshWorktree: true,
+      worktreeRoot: pnpDir,
+    });
+    expect(pnpRes.envMissing).toBeUndefined();
+    expect(pnpRes.outcome).toBe("pass");
+
+    // 4. Fresh worktree with host .venv absent in worktree -> Python envMissing: true
+    const pyHost = path.join(tmpDir, "py-host");
+    const pyWt = path.join(tmpDir, "py-wt");
+    fs.mkdirSync(path.join(pyHost, ".venv"), { recursive: true });
+    fs.mkdirSync(pyWt, { recursive: true });
+    const pyMissing = await runCheckCommand("pytest", {
+      cwd: pyWt,
+      stack: "python",
+      isFreshWorktree: true,
+      worktreeRoot: pyWt,
+      hostRepoRoot: pyHost,
+    });
+    expect(pyMissing.outcome).toBe("unknown");
+    expect(pyMissing.envMissing).toBe(true);
+
+    // 5. Real code failure printing Cannot find module './deleted' / No module named foo stays outcome: fail
+    const brokenCodeDir = path.join(tmpDir, "broken-code");
+    fs.mkdirSync(path.join(brokenCodeDir, "node_modules"), { recursive: true });
+    fs.writeFileSync(
+      path.join(brokenCodeDir, "package.json"),
+      JSON.stringify({ devDependencies: { vitest: "^2.0.0" } }),
+    );
+    const brokenRes = await runCheckCommand(
+      `node -e "console.error('Error: Cannot find module ./deleted'); console.error('ModuleNotFoundError: No module named foo'); process.exit(1)"`,
+      {
+        cwd: brokenCodeDir,
+        stack: "node",
+        isFreshWorktree: true,
+        worktreeRoot: brokenCodeDir,
+      },
+    );
+    expect(brokenRes.outcome).toBe("fail");
+    expect(brokenRes.envMissing).toBeUndefined();
+  });
+
+  it("previews reviewed-revision package.json in --auto-check --dry-run, fails before spend on envMissing, and requires --auto-check for repo checks", async () => {
+    initGitRepo(tmpDir);
+    fs.writeFileSync(
+      path.join(tmpDir, "package.json"),
+      JSON.stringify({
+        packageManager: "pnpm@9.0.0",
+        devDependencies: { vitest: "^2.0.0" },
+        scripts: {
+          test: "vitest run",
+          "test:watch": "vitest",
+          dev: "vite",
+        },
+      }) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".dissentrc.json"),
+      JSON.stringify({
+        checks: { repoTest: "node -e \"require('fs').writeFileSync('ran-repo.txt','1')\"" },
+      }),
+    );
+    execFileSync("git", ["add", "package.json", ".dissentrc.json"], {
+      cwd: tmpDir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["commit", "-m", "add manifests"], { cwd: tmpDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(tmpDir, "app.ts"), "export const v = 2;\n", "utf8");
+
+    // 1. --trust-repo-config alone NEVER executes repo .dissentrc.json checks
+    let trustCorroborateCalled = false;
+    const trustCode = await main(["review", "--trust-repo-config", "--format", "json"], {
+      cwd: tmpDir,
+      env: { AI_GATEWAY_API_KEY: "test-key" },
+      stdout: () => {},
+      stderr: () => {},
+      customCorroborate: (opts) => {
+        trustCorroborateCalled = true;
+        return corroborate({
+          ...opts,
+          witnesses: {
+            a: makeCodeReviewOk("pa", "ma"),
+            b: makeCodeReviewOk("pb", "mb"),
+          } as any,
+        });
+      },
+    });
+    expect(trustCode).toBe(EXIT_CODES.CLEAN);
+    expect(trustCorroborateCalled).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, "ran-repo.txt"))).toBe(false);
+
+    // 2. --auto-check --dry-run previews reviewed-revision scripts + bodies without executing
+    let dryOut = "";
+    const dryCode = await main(["review", "--auto-check", "--dry-run"], {
+      cwd: tmpDir,
+      env: { AI_GATEWAY_API_KEY: "test-key" },
+      stdout: (m) => (dryOut += m),
+      stderr: () => {},
+    });
+    expect(dryCode).toBe(EXIT_CODES.CLEAN);
+    const dryJson = JSON.parse(dryOut);
+    expect(dryJson.wouldRunChecks).toEqual([
+      {
+        name: "test",
+        command: "pnpm run test",
+        source: "auto-check",
+        stack: "node",
+        scriptBody: "vitest run",
+      },
+    ]);
+
+    // 3. --auto-check on Node repo without node_modules fails BEFORE calling customCorroborate (exit 1, $0 spend)
+    let envOut = "";
+    let spendCorroborateCalled = false;
+    const envCode = await main(
+      ["review", "--auto-check", "--no-epistemic-exit", "--format", "json"],
+      {
+        cwd: tmpDir,
+        env: { AI_GATEWAY_API_KEY: "test-key" },
+        stdout: (m) => (envOut += m),
+        stderr: () => {},
+        customCorroborate: (opts) => {
+          spendCorroborateCalled = true;
+          return corroborate({
+            ...opts,
+            witnesses: {
+              a: makeCodeReviewOk("pa", "ma"),
+              b: makeCodeReviewOk("pb", "mb"),
+            } as any,
+          });
+        },
+      },
+    );
+    expect(envCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+    expect(spendCorroborateCalled).toBe(false);
+    const envParsed = JSON.parse(envOut);
+    expect(envParsed.error?.code).toBe("check-env-missing");
+    expect(envParsed.checks?.[0]?.envMissing).toBe(true);
+
+    // 4. Mixed real fail + envMissing -> proceeds to exit 4 and keeps envMissing row in CliEnvelope.checks
+    let mixedOut = "";
+    const mixedCode = await main(
+      [
+        "review",
+        "--check",
+        'cargo=node -e "process.exit(1)"',
+        "--check",
+        "nodeTest=pnpm run test",
+        "--format",
+        "json",
+      ],
+      {
+        cwd: tmpDir,
+        env: { AI_GATEWAY_API_KEY: "test-key" },
+        stdout: (m) => (mixedOut += m),
+        stderr: () => {},
+        customCorroborate: (opts) =>
+          corroborate({
+            ...opts,
+            witnesses: {
+              a: makeCodeReviewOk("pa", "ma"),
+              b: makeCodeReviewOk("pb", "mb"),
+            } as any,
+          }),
+      },
+    );
+    expect(mixedCode).toBe(EXIT_CODES.DETERMINISTIC_REJECTION);
+    const mixedParsed = JSON.parse(mixedOut);
+    expect(mixedParsed.checks.find((c: any) => c.name === "cargo")?.outcome).toBe("fail");
+    expect(mixedParsed.checks.find((c: any) => c.name === "nodeTest")?.envMissing).toBe(true);
+  });
+
+  it("aborts with auto-check-mismatch before running any command when worktree checks differ from preview", async () => {
+    initGitRepo(tmpDir);
+    fs.writeFileSync(
+      path.join(tmpDir, "package.json"),
+      JSON.stringify({
+        scripts: { test: "node -e \"require('fs').writeFileSync('must-not-run.txt','1')\"" },
+      }) + "\n",
+    );
+    execFileSync("git", ["add", "package.json"], { cwd: tmpDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "add pkg"], { cwd: tmpDir, stdio: "ignore" });
+
+    let corroborateCalled = false;
+    const runtime = createPipelineRuntime(
+      {
+        cwd: tmpDir,
+        env: { AI_GATEWAY_API_KEY: "test-key" },
+        stdout: () => {},
+        stderr: () => {},
+        customCorroborate: (opts) => {
+          corroborateCalled = true;
+          return corroborate(opts);
+        },
+      },
+      { format: "json", gating: true },
+    );
+
+    const res = await dispatch(
+      {
+        kind: "review",
+        diffRes: {
+          diffText: "diff --git a/app.ts b/app.ts\n",
+          rawPatchText: "diff --git a/app.ts b/app.ts\n",
+          changedFiles: ["app.ts"],
+          addedFiles: [],
+          renameOnlyFiles: [],
+          meta: {
+            sha256: "abc",
+            target: "base",
+            totalBytes: 10,
+            reviewedBytes: 10,
+            limitBytes: 1000,
+            truncated: false,
+            untrackedIncluded: false,
+            omittedFiles: [],
+            blockedFiles: [],
+          },
+        },
+        contextRes: {
+          contextText: "",
+          contextFiles: [],
+          contextBytes: 0,
+          truncated: false,
+          blockedFiles: [],
+          omittedFiles: [],
+          omittedEntries: [],
+          unavailableContextFiles: [],
+          secretContentFindings: [],
+        },
+        allBlocked: [],
+        reviewOpts: { base: "main", worktree: true, autoCheck: true, format: "json" },
+        resolvedChecks: [
+          {
+            name: "test",
+            command: "npm run test",
+            source: "auto-check",
+            stack: "node",
+            scriptBody: "vitest run",
+          },
+        ],
+        effectiveDiffLimitBytes: 1000,
+        effectiveContextLimitBytes: 1000,
+      },
+      {
+        resolvedPreset: undefined,
+        presetMeta: undefined,
+        normalizedSchemaBytes: 0,
+        aiSchema: undefined,
+        compare: undefined,
+        strictCoverage: false,
+        customSchemaInput: undefined,
+        gateRule: null,
+      },
+      {
+        parsedRoutes: [],
+        effectiveRoutes: [],
+        matchedAuthorRoutes: [],
+        excludeAuthor: false,
+        authorExclusionMatched: false,
+      },
+      { instructions: "", prompt: "" },
+      {
+        mode: "review",
+        gating: true,
+        blind: true,
+        format: "json",
+        failOn: "review-required",
+        gateQuorum: undefined,
+        noEpistemicExit: false,
+        strictFillRequired: undefined,
+        strictCoverage: undefined,
+        timeoutMs: 30_000,
+        maxRetries: 0,
+        maxConcurrency: 2,
+        maxOutputTokens: 8192,
+        maxInputTokens: undefined,
+        maxCost: undefined,
+        escalateOnReview: true,
+        quiet: true,
+        allowTruncate: false,
+        dryRun: false,
+        worktree: true,
+        saveLedger: undefined,
+        requireOfflineReceipt: false,
+        configOverrides: undefined,
+      },
+      runtime,
+    );
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.failure.exitCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+      expect(res.failure.envelope?.error?.code).toBe("auto-check-mismatch");
+    }
+    expect(corroborateCalled).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "must-not-run.txt"))).toBe(false);
+  });
+
+  it("rejects --check combined with --auto-check and fails before spend when a toolchain binary is missing (127/9009)", async () => {
+    initGitRepo(tmpDir);
+    fs.writeFileSync(path.join(tmpDir, "app.ts"), "export const v = 2;\n", "utf8");
+
+    // 1. Explicit --check + --auto-check -> exit 1 invalid-argument
+    let comboOut = "";
+    const comboCode = await main(
+      ["review", "--check", 'node -e "process.exit(0)"', "--auto-check", "--format", "json"],
+      {
+        cwd: tmpDir,
+        env: { AI_GATEWAY_API_KEY: "test-key" },
+        stdout: (m) => (comboOut += m),
+        stderr: () => {},
+      },
+    );
+    expect(comboCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+    expect(JSON.parse(comboOut).error?.code).toBe("invalid-argument");
+
+    // 2. Missing bare toolchain binary (cargo) on PATH -> envMissing: true, exits 1 BEFORE corroborate()
+    const emptyBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-empty-path-"));
+    try {
+      let missingOut = "";
+      let corroborateCalled = false;
+      const missingCode = await main(
+        ["review", "--check", "cargo test", "--no-epistemic-exit", "--format", "json"],
+        {
+          cwd: tmpDir,
+          env: {
+            AI_GATEWAY_API_KEY: "test-key",
+            PATH: emptyBinDir,
+            Path: emptyBinDir,
+          },
+          stdout: (m) => (missingOut += m),
+          stderr: () => {},
+          customCorroborate: (opts) => {
+            corroborateCalled = true;
+            return corroborate({
+              ...opts,
+              witnesses: {
+                a: makeCodeReviewOk("pa", "ma"),
+                b: makeCodeReviewOk("pb", "mb"),
+              } as any,
+            });
+          },
+        },
+      );
+      expect(missingCode).toBe(EXIT_CODES.CONFIG_OR_ARGUMENT_ERROR);
+      expect(corroborateCalled).toBe(false);
+      const parsed = JSON.parse(missingOut);
+      expect(parsed.error?.code).toBe("check-env-missing");
+      expect(parsed.checks?.[0]?.envMissing).toBe(true);
+    } finally {
+      fs.rmSync(emptyBinDir, { recursive: true, force: true });
+    }
   });
 });

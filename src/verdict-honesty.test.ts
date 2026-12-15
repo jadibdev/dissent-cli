@@ -768,4 +768,122 @@ describe("Verdict Honesty, Truncation Boundaries, Worktree Isolation & Git Harde
     expect(resWarnPartial.envelope?.status).toBe("review-required");
     expect(resWarnPartial.envelope?.reviewCoverage?.partial).toBe(true);
   });
+
+  it("monotonic gate denominator: N=5 with 2 eligible blockers + 3 inconsistent clean votes stays blocked under majority and all even with --no-epistemic-exit", async () => {
+    const patchPath = path.join(tmpDir, "change.diff");
+    fs.writeFileSync(
+      patchPath,
+      [
+        "diff --git a/src/auth.ts b/src/auth.ts",
+        "--- a/src/auth.ts",
+        "+++ b/src/auth.ts",
+        "@@ -1 +1 @@",
+        "-export const allow = false;",
+        "+export const allow = true;",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const makeCustomCodeReviewModel = (
+      provider: string,
+      modelId: string,
+      overrides: Record<string, unknown>,
+    ) =>
+      new MockLanguageModelV4({
+        provider,
+        modelId,
+        doGenerate: (async () => ({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                contextSufficient: true,
+                hasBlockingIssue: false,
+                weakensTests: false,
+                changesPublicApi: false,
+                securityConcern: false,
+                promptInjectionSuspected: false,
+                introducesRegressionRisk: "low",
+                missingTests: false,
+                affectedAreas: [],
+                summary: "Review complete.",
+                blockingIssues: "",
+                ...overrides,
+              }),
+            },
+          ],
+          finishReason: { unified: "stop", raw: "stop" },
+          warnings: [],
+          usage: {
+            inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 20, text: 20, reasoning: 0 },
+          },
+          rawCall: { rawPrompt: null, rawSettings: {} },
+        })) as any,
+      });
+
+    const models5 = [
+      "openai/gpt-4o-mini",
+      "google/gemini-2.5-flash",
+      "anthropic/claude-3.5-haiku",
+      "alibaba/qwen3-coder-next",
+      "zai/glm-4.7-flash",
+    ];
+
+    const buildWitnesses5 = () => ({
+      e1: makeCustomCodeReviewModel("openai", "gpt-4o-mini", {
+        hasBlockingIssue: true,
+        blockingIssues: "Unconditional auth bypass.",
+        summary: "Blocking auth bypass.",
+      }),
+      e2: makeCustomCodeReviewModel("google", "gemini-2.5-flash", {
+        hasBlockingIssue: true,
+        blockingIssues: "Auth check always returns true.",
+        summary: "Blocking auth bypass.",
+      }),
+      // Inconsistent clean votes: blockingIssues non-empty while hasBlockingIssue is false
+      i1: makeCustomCodeReviewModel("anthropic", "claude-3.5-haiku", {
+        hasBlockingIssue: false,
+        blockingIssues: "Potential issue noted.",
+      }),
+      i2: makeCustomCodeReviewModel("alibaba", "qwen3-coder-next", {
+        hasBlockingIssue: false,
+        blockingIssues: "Another noted issue.",
+      }),
+      i3: makeCustomCodeReviewModel("zai", "glm-4.7-flash", {
+        hasBlockingIssue: false,
+        blockingIssues: "Contradictory clean vote.",
+      }),
+    });
+
+    for (const gateQuorum of ["majority", "all"] as const) {
+      const res = await handleReview(
+        {
+          patchFile: patchPath,
+          models: models5,
+          gateQuorum,
+          noEpistemicExit: true,
+          format: "json",
+        },
+        {
+          cwd: tmpDir,
+          stdout: () => {},
+          stderr: () => {},
+          modelResolverDeps: { env: { AI_GATEWAY_API_KEY: "test-key" } },
+          customCorroborate: ((corOpts: Parameters<typeof corroborate>[0]) =>
+            corroborate({
+              ...corOpts,
+              witnesses: buildWitnesses5() as any,
+            })) as typeof corroborate,
+        },
+      );
+
+      expect(res.exitCode).toBe(EXIT_CODES.EPISTEMIC_ATTENTION_REQUIRED);
+      expect(res.envelope?.status).toBe("blocked");
+      expect(res.envelope?.gate?.blocked).toBe(true);
+      expect(res.envelope?.gate?.triggeredBy).toEqual(["e1", "e2"]);
+      expect(res.envelope?.gate?.disqualifiedWitnesses).toEqual(["i1", "i2", "i3"]);
+    }
+  });
 });

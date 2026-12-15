@@ -154,9 +154,13 @@ export function analyze(
       const effectiveRule: PresetGateRule = analyzeOpts.gateQuorum
         ? { ...schemaState.gateRule, quorum: analyzeOpts.gateQuorum }
         : schemaState.gateRule;
-      // Monotonic safety: inconsistent witnesses never lose a vote that matches the gate rule.
-      // They are only excluded from clearing quorum (via consistentAnsweredCount).
-      const evalRes = evaluateVerdictGate(effectiveRule, answeredWitnessOutputs);
+      // Monotonic safety: ineligible witnesses keep blocking votes, but their non-blocking votes
+      // never dilute the gate denominator or count toward clearing quorum.
+      const evalRes = evaluateVerdictGate(
+        effectiveRule,
+        answeredWitnessOutputs,
+        inconsistentLabels,
+      );
       gateEnvelope = {
         rule: effectiveRule,
         ...evalRes,

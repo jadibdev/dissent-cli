@@ -296,5 +296,66 @@ describe("schema-loader.ts, presets.ts & consistency.ts", () => {
 
       expect(evaluateVerdictGate(crGate, [])).toEqual({ blocked: false, triggeredBy: [] });
     });
+
+    it("excludes ineligible non-blocking votes from majority and all denominators while keeping ineligible blockers", () => {
+      const crGate = resolvePreset("code-review").gate!;
+      const blockOutput = { hasBlockingIssue: true, securityConcern: false, weakensTests: false };
+      const cleanOutput = { hasBlockingIssue: false, securityConcern: false, weakensTests: false };
+
+      // N=5: 2 eligible blockers + 3 ineligible clean votes -> 2/2 majority => blocked
+      expect(
+        evaluateVerdictGate(
+          crGate,
+          [
+            { label: "e1", output: blockOutput },
+            { label: "e2", output: blockOutput },
+            { label: "i1", output: cleanOutput },
+            { label: "i2", output: cleanOutput },
+            { label: "i3", output: cleanOutput },
+          ],
+          new Set(["i1", "i2", "i3"]),
+        ),
+      ).toEqual({ blocked: true, triggeredBy: ["e1", "e2"] });
+
+      // Same N=5 under 'all' quorum -> 2/2 => blocked
+      expect(
+        evaluateVerdictGate(
+          { ...crGate, quorum: "all" },
+          [
+            { label: "e1", output: blockOutput },
+            { label: "e2", output: blockOutput },
+            { label: "i1", output: cleanOutput },
+            { label: "i2", output: cleanOutput },
+            { label: "i3", output: cleanOutput },
+          ],
+          new Set(["i1", "i2", "i3"]),
+        ),
+      ).toEqual({ blocked: true, triggeredBy: ["e1", "e2"] });
+
+      // N=3: 2 eligible clean + 1 ineligible blocker -> 1/3 majority => NOT blocked
+      expect(
+        evaluateVerdictGate(
+          crGate,
+          [
+            { label: "e1", output: cleanOutput },
+            { label: "e2", output: cleanOutput },
+            { label: "i1", output: blockOutput },
+          ],
+          new Set(["i1"]),
+        ),
+      ).toEqual({ blocked: false, triggeredBy: ["i1"] });
+
+      // All witnesses ineligible and clean -> effectivePoolCount === 0 => NOT blocked (even under 'all')
+      expect(
+        evaluateVerdictGate(
+          { ...crGate, quorum: "all" },
+          [
+            { label: "i1", output: cleanOutput },
+            { label: "i2", output: cleanOutput },
+          ],
+          new Set(["i1", "i2"]),
+        ),
+      ).toEqual({ blocked: false, triggeredBy: [] });
+    });
   });
 });

@@ -212,28 +212,39 @@ function matchesCondition(output: Record<string, unknown>, cond: GateCondition):
 export function evaluateVerdictGate(
   gate: PresetGateRule | undefined,
   answeredWitnesses: Array<{ label: string; output: Record<string, unknown> }>,
+  ineligibleLabels?: ReadonlySet<string>,
 ): { blocked: boolean; triggeredBy: string[] } {
   if (!gate || answeredWitnesses.length === 0) {
     return { blocked: false, triggeredBy: [] };
   }
 
   const triggeredBy: string[] = [];
+  let effectivePoolCount = 0;
+
   for (const witness of answeredWitnesses) {
     const matched = gate.anyOf.some((clause) =>
       clause.every((cond) => matchesCondition(witness.output, cond)),
     );
+    const isIneligible = ineligibleLabels?.has(witness.label) ?? false;
     if (matched) {
       triggeredBy.push(witness.label);
+      effectivePoolCount++;
+    } else if (!isIneligible) {
+      effectivePoolCount++;
     }
+  }
+
+  if (effectivePoolCount === 0) {
+    return { blocked: false, triggeredBy };
   }
 
   let blocked = false;
   if (gate.quorum === "any") {
     blocked = triggeredBy.length >= 1;
   } else if (gate.quorum === "majority") {
-    blocked = triggeredBy.length > answeredWitnesses.length / 2;
+    blocked = triggeredBy.length > effectivePoolCount / 2;
   } else if (gate.quorum === "all") {
-    blocked = triggeredBy.length === answeredWitnesses.length;
+    blocked = triggeredBy.length === effectivePoolCount;
   }
 
   return { blocked, triggeredBy };

@@ -38,6 +38,8 @@ describe("out-of-diff read-tools evaluation fixtures (PR 2a)", () => {
       cleanups.push(repo.cleanup);
 
       expect(repo.fixtureId).toBe(meta.id);
+      expect(path.basename(repo.repoDir)).not.toContain(meta.id);
+      expect(repo.repoDir).not.toMatch(GIVEAWAY_REGEX);
       expect(repo.baseCommitSha).toMatch(/^[0-9a-f]{40}$/);
       expect(repo.headCommitSha).toMatch(/^[0-9a-f]{40}$/);
       expect(repo.headCommitSha).not.toBe(repo.baseCommitSha);

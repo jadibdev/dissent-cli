@@ -82,6 +82,10 @@ describe("read-tools sandboxed primitives (PR 2a)", () => {
       "C:\\Windows\\win.ini",
       ".git/config",
       ".git",
+      ".git./config",
+      ".git /config",
+      ".git::$INDEX_ALLOCATION/config",
+      "a.txt::$DATA",
       "sub/.GIT/HEAD",
       "bad\0file.ts",
     ]) {
@@ -420,4 +424,87 @@ describe("read-tools sandboxed primitives (PR 2a)", () => {
     expect(trace.totalBytesReturned).toBeLessThanOrEqual(2200);
     expect(trace.pathsRead).toEqual(["big.txt"]);
   });
+
+  it("allows untracked non-ignored files in fs mode only when git ls-files lists them", () => {
+    const { repoDir, cleanup } = makeTempRepo();
+    cleanups.push(cleanup);
+
+    writeRepoFile(repoDir, ".gitignore", "*.log\n");
+    writeRepoFile(repoDir, "tracked.txt", "tracked\n");
+    runGit(repoDir, ["add", ".gitignore", "tracked.txt"]);
+    runGit(repoDir, ["commit", "-m", "init"]);
+
+    writeRepoFile(repoDir, "untracked-clean.txt", "safe untracked\n");
+    writeRepoFile(repoDir, "ignored.log", "ignored secret log\n");
+
+    const session = createReadToolsSession({ rootDir: repoDir, backend: "fs" });
+    expect(
+      unwrapFencedPayload(session.executeTool("read_file", { path: "untracked-clean.txt" }).output)
+        .body,
+    ).toContain("L1: safe untracked");
+
+    const ignRes = session.executeTool("read_file", { path: "ignored.log" });
+    expect(ignRes.blockedReason).toBe("gitignored");
+    expect(ignRes.output).not.toContain("ignored secret log");
+  });
+
+  it.runIf(process.platform === "win32")(
+    "blocks Windows 8.3 short-names (GIT~1) and NTFS stream aliases for .git and tracked files",
+    () => {
+      const { repoDir, cleanup } = makeTempRepo();
+      cleanups.push(cleanup);
+
+      writeRepoFile(repoDir, "a.txt", "hello clean world\n");
+      runGit(repoDir, ["add", "a.txt"]);
+      runGit(repoDir, ["commit", "-m", "initial commit"]);
+
+      const sentinel = "SENTINEL_GIT_CONFIG_SECRET_9876";
+      fs.appendFileSync(
+        path.join(repoDir, ".git", "config"),
+        `\n[dissentProbe]\n\ttoken = ${sentinel}\n`,
+        "utf8",
+      );
+
+      const session = createReadToolsSession({ rootDir: repoDir, backend: "fs" });
+
+      for (const dangerousPath of [
+        ".git/config",
+        ".git./config",
+        ".git /config",
+        "GIT~1/config",
+        "GIT~1",
+        ".git::$INDEX_ALLOCATION/config",
+        ".git::$INDEX_ALLOCATION",
+        "a.txt::$DATA",
+      ]) {
+        const readRes = session.executeTool("read_file", { path: dangerousPath });
+        expect(readRes.blockedReason).toBe("path-escape");
+        expect(readRes.output).not.toContain(sentinel);
+        expect(readRes.output).not.toContain("hello clean world");
+      }
+
+      for (const dangerousDir of ["GIT~1", "GIT~1/config", ".git::$INDEX_ALLOCATION"]) {
+        const listRes = session.executeTool("list_dir", { path: dangerousDir });
+        expect(listRes.blockedReason).toBe("path-escape");
+        expect(listRes.output).toContain("[BLOCKED:");
+        expect(listRes.output).not.toContain(sentinel);
+        expect(listRes.output).not.toContain("HEAD");
+        if (!dangerousDir.includes("config")) {
+          expect(listRes.output).not.toContain("config");
+        }
+      }
+
+      const searchRes = session.executeTool("search_code", {
+        query: sentinel,
+        path: "GIT~1/config",
+      });
+      expect(searchRes.blockedReason).toBe("path-escape");
+      expect(searchRes.output).not.toContain(sentinel);
+
+      // Legitimate tracked file remains readable
+      const okRead = session.executeTool("read_file", { path: "a.txt" });
+      expect(okRead.blockedReason).toBeUndefined();
+      expect(unwrapFencedPayload(okRead.output).body).toContain("L1: hello clean world");
+    },
+  );
 });

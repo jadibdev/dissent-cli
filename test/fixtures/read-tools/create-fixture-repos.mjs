@@ -65,7 +65,7 @@ export function createReadToolsFixtureRepo(fixtureId) {
     throw new Error(`Missing base/ or head/ directory for fixture '${fixtureId}' at '${fixtureRoot}'.`);
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `dissent-rt-${fixtureId}-`));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dissent-rt-"));
   const git = (args) =>
     execFileSync("git", args, {
       cwd: tmpDir,

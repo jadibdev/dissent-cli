@@ -342,7 +342,21 @@ export function normalizeRepoPath(
         message: `Path traversal is not permitted: ${rawPath}`,
       };
     }
-    if (seg.toLowerCase() === ".git") {
+    if (seg.includes(":")) {
+      return {
+        ok: false,
+        reason: "path-escape",
+        message: `Colon or NTFS stream syntax is not permitted in path: ${rawPath}`,
+      };
+    }
+    if (process.platform === "win32" && /~\d+/.test(seg)) {
+      return {
+        ok: false,
+        reason: "path-escape",
+        message: `Windows 8.3 short-name segment is not permitted: ${rawPath}`,
+      };
+    }
+    if (seg.replace(/[. ]+$/, "").toLowerCase() === ".git") {
       return {
         ok: false,
         reason: "path-escape",
@@ -476,7 +490,7 @@ function inspectFsPath(
   rootReal: string,
   relPath: string,
 ):
-  | { ok: true; absPath: string; isDir: boolean }
+  | { ok: true; absPath: string; canonicalRel: string; isDir: boolean }
   | { ok: false; reason: ReadToolBlockedReason; message: string } {
   let current = rootReal;
   for (const seg of relPath.split("/")) {
@@ -513,16 +527,34 @@ function inspectFsPath(
       message: `[BLOCKED: path resolves outside repository root: ${relPath}]`,
     };
   }
-  return { ok: true, absPath: resolvedReal, isDir: finalStat.isDirectory() };
+  const canonicalNorm = normalizeRepoPath(relFromRoot, false);
+  if (!canonicalNorm.ok) {
+    return canonicalNorm;
+  }
+  return {
+    ok: true,
+    absPath: resolvedReal,
+    canonicalRel: canonicalNorm.path,
+    isDir: finalStat.isDirectory(),
+  };
 }
 
-function isFsPathGitIgnored(rootReal: string, relPath: string): boolean {
-  const lsRes = runGit(rootReal, ["ls-files", "-co", "--exclude-standard", "-z", "--", relPath]);
-  if (lsRes.status === 0) {
-    const listed = lsRes.stdout.toString("utf8").split("\0").filter(Boolean);
-    if (listed.includes(relPath)) return false;
-  }
-  const ignoreRes = runGit(rootReal, ["check-ignore", "--no-index", "--quiet", "--", relPath]);
+function isFsPathAllowedByGit(rootReal: string, canonicalRel: string): boolean {
+  const lsRes = runGit(rootReal, [
+    "ls-files",
+    "-co",
+    "--exclude-standard",
+    "-z",
+    "--",
+    canonicalRel,
+  ]);
+  if (lsRes.status !== 0) return false;
+  const listed = lsRes.stdout.toString("utf8").split("\0").filter(Boolean);
+  return listed.includes(canonicalRel);
+}
+
+function isGitIgnoredLabel(rootReal: string, canonicalRel: string): boolean {
+  const ignoreRes = runGit(rootReal, ["check-ignore", "--no-index", "--quiet", "--", canonicalRel]);
   return ignoreRes.status === 0;
 }
 
@@ -752,18 +784,19 @@ export function createReadToolsSession(options: ReadToolsSessionOptions): ReadTo
     }
 
     let fileBuf: Buffer;
+    let recordedPath = relPath;
     if (options.backend === "fs") {
-      if (isFsPathGitIgnored(rootReal, relPath)) {
-        return fail(
-          "read_file",
-          argsSummary,
-          "gitignored",
-          `[BLOCKED: path is excluded by .gitignore: ${relPath}]`,
-          relPath,
-        );
-      }
       const fsCheck = inspectFsPath(rootReal, relPath);
       if (!fsCheck.ok) {
+        if (fsCheck.reason === "not-found" && isGitIgnoredLabel(rootReal, relPath)) {
+          return fail(
+            "read_file",
+            argsSummary,
+            "gitignored",
+            `[BLOCKED: path is excluded by .gitignore: ${relPath}]`,
+            relPath,
+          );
+        }
         return fail("read_file", argsSummary, fsCheck.reason, fsCheck.message, relPath);
       }
       if (fsCheck.isDir) {
@@ -775,6 +808,27 @@ export function createReadToolsSession(options: ReadToolsSessionOptions): ReadTo
           relPath,
         );
       }
+      const canonicalFilter = checkPathFilter(fsCheck.canonicalRel, allowSecretFiles);
+      if (!canonicalFilter.ok) {
+        return fail(
+          "read_file",
+          argsSummary,
+          canonicalFilter.reason,
+          canonicalFilter.message,
+          fsCheck.canonicalRel,
+        );
+      }
+      if (!isFsPathAllowedByGit(rootReal, fsCheck.canonicalRel)) {
+        const reason: ReadToolBlockedReason = isGitIgnoredLabel(rootReal, fsCheck.canonicalRel)
+          ? "gitignored"
+          : "not-found";
+        const msg =
+          reason === "gitignored"
+            ? `[BLOCKED: path is excluded by .gitignore: ${fsCheck.canonicalRel}]`
+            : `[NOT FOUND: path is not listed by git: ${fsCheck.canonicalRel}]`;
+        return fail("read_file", argsSummary, reason, msg, fsCheck.canonicalRel);
+      }
+      recordedPath = fsCheck.canonicalRel;
       fileBuf = fs.readFileSync(fsCheck.absPath);
     } else {
       const objCheck = inspectGitObjectPath(rootReal, pinnedCommitSha!, relPath);
@@ -807,10 +861,10 @@ export function createReadToolsSession(options: ReadToolsSessionOptions): ReadTo
     if (totalLines === 0) {
       return finalize({
         tool: "read_file",
-        target: relPath,
+        target: recordedPath,
         argsSummary,
-        rawBody: `${relPath} (empty file, 0 lines)`,
-        recordPaths: [relPath],
+        rawBody: `${recordedPath} (empty file, 0 lines)`,
+        recordPaths: [recordedPath],
       });
     }
     if (start > totalLines) {
@@ -819,7 +873,7 @@ export function createReadToolsSession(options: ReadToolsSessionOptions): ReadTo
         argsSummary,
         "invalid-args",
         `[INVALID ARGS: startLine ${start} exceeds file length (${totalLines} lines)]`,
-        relPath,
+        recordedPath,
       );
     }
 
@@ -827,23 +881,23 @@ export function createReadToolsSession(options: ReadToolsSessionOptions): ReadTo
     const clampedEnd = Math.min(targetEnd, start + MAX_READ_FILE_LINES - 1);
     const sliced = lines.slice(start - 1, clampedEnd);
     const sliceText = sliced.join("\n");
-    const secretCheck = scanSecretsOrAllow(sliceText, relPath);
+    const secretCheck = scanSecretsOrAllow(sliceText, recordedPath);
     if (!secretCheck.ok) {
-      return fail("read_file", argsSummary, "secret-content", secretCheck.message, relPath);
+      return fail("read_file", argsSummary, "secret-content", secretCheck.message, recordedPath);
     }
 
     const lineTruncated = clampedEnd < targetEnd;
-    const header = `${relPath} (lines ${start}-${clampedEnd} of ${totalLines}${
+    const header = `${recordedPath} (lines ${start}-${clampedEnd} of ${totalLines}${
       lineTruncated ? `, capped at ${MAX_READ_FILE_LINES} lines` : ""
     })`;
     const formatted = [header, ...sliced.map((line, i) => `L${start + i}: ${line}`)].join("\n");
     return finalize({
       tool: "read_file",
-      target: relPath,
+      target: recordedPath,
       argsSummary,
       rawBody: formatted,
       lineTruncated,
-      recordPaths: [relPath],
+      recordPaths: [recordedPath],
     });
   };
 
@@ -872,6 +926,67 @@ export function createReadToolsSession(options: ReadToolsSessionOptions): ReadTo
     return { ok: true, relPath: norm.path };
   };
 
+  const validateFsFilterTarget = (
+    tool: "search_code" | "list_dir",
+    relPath: string,
+    argsSummary: string,
+  ): { ok: true; canonicalRel: string } | { ok: false; result: ReadToolExecutionResult } => {
+    const fsCheck = inspectFsPath(rootReal, relPath);
+    if (!fsCheck.ok) {
+      if (fsCheck.reason === "not-found" && isGitIgnoredLabel(rootReal, relPath)) {
+        return {
+          ok: false,
+          result: fail(
+            tool,
+            argsSummary,
+            "gitignored",
+            `[BLOCKED: path is excluded by .gitignore: ${relPath}]`,
+            relPath,
+          ),
+        };
+      }
+      if (fsCheck.reason !== "not-found") {
+        return {
+          ok: false,
+          result: fail(tool, argsSummary, fsCheck.reason, fsCheck.message, relPath),
+        };
+      }
+      return { ok: true, canonicalRel: relPath };
+    }
+    const filter = checkPathFilter(fsCheck.canonicalRel, allowSecretFiles);
+    if (!filter.ok) {
+      return {
+        ok: false,
+        result: fail(tool, argsSummary, filter.reason, filter.message, fsCheck.canonicalRel),
+      };
+    }
+    if (isGitIgnoredLabel(rootReal, fsCheck.canonicalRel)) {
+      return {
+        ok: false,
+        result: fail(
+          tool,
+          argsSummary,
+          "gitignored",
+          `[BLOCKED: path is excluded by .gitignore: ${fsCheck.canonicalRel}]`,
+          fsCheck.canonicalRel,
+        ),
+      };
+    }
+    if (!fsCheck.isDir && !isFsPathAllowedByGit(rootReal, fsCheck.canonicalRel)) {
+      return {
+        ok: false,
+        result: fail(
+          tool,
+          argsSummary,
+          "not-found",
+          `[NOT FOUND: path is not listed by git: ${fsCheck.canonicalRel}]`,
+          fsCheck.canonicalRel,
+        ),
+      };
+    }
+    return { ok: true, canonicalRel: fsCheck.canonicalRel };
+  };
+
   const handleSearchCode = (rawArgs: unknown): ReadToolExecutionResult => {
     const parsed = SearchCodeArgsSchema.safeParse(stripNullishFields(rawArgs));
     if (!parsed.success) {
@@ -897,17 +1012,13 @@ export function createReadToolsSession(options: ReadToolsSessionOptions): ReadTo
       `${query}${rawPath ? ` in ${rawPath}` : ""}`,
     );
     if (!pathResolved.ok) return pathResolved.result;
-    const relPath = pathResolved.relPath;
+    let relPath = pathResolved.relPath;
 
     const argsSummary = `q=${JSON.stringify(query)}${relPath ? ` path=${relPath}` : ""} max=${maxResults}`;
-    if (options.backend === "fs" && relPath && isFsPathGitIgnored(rootReal, relPath)) {
-      return fail(
-        "search_code",
-        argsSummary,
-        "gitignored",
-        `[BLOCKED: path is excluded by .gitignore: ${relPath}]`,
-        relPath,
-      );
+    if (options.backend === "fs" && relPath) {
+      const targetCheck = validateFsFilterTarget("search_code", relPath, argsSummary);
+      if (!targetCheck.ok) return targetCheck.result;
+      relPath = targetCheck.canonicalRel;
     }
 
     const grepArgs = ["grep", "-n", "-I", "-F", "-z", "-m", String(MAX_SEARCH_RESULTS)];
@@ -1243,17 +1354,13 @@ export function createReadToolsSession(options: ReadToolsSessionOptions): ReadTo
       `path=${parsed.data.path ?? "."}`,
     );
     if (!pathResolved.ok) return pathResolved.result;
-    const relDir = pathResolved.relPath;
+    let relDir = pathResolved.relPath;
 
     const argsSummary = `${relDir || "."} depth=${depth}`;
-    if (options.backend === "fs" && relDir && isFsPathGitIgnored(rootReal, relDir)) {
-      return fail(
-        "list_dir",
-        argsSummary,
-        "gitignored",
-        `[BLOCKED: path is excluded by .gitignore: ${relDir}]`,
-        relDir,
-      );
+    if (options.backend === "fs" && relDir) {
+      const targetCheck = validateFsFilterTarget("list_dir", relDir, argsSummary);
+      if (!targetCheck.ok) return targetCheck.result;
+      relDir = targetCheck.canonicalRel;
     }
 
     let rawFiles: string[];

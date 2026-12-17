@@ -264,7 +264,7 @@ describe("read-tools sandboxed primitives (PR 2a)", () => {
     const headSha = runGit(repoDir, ["rev-parse", "HEAD"]);
 
     // Create an actual stash on disk so refs/stash exists in the repo!
-    writeRepoFile(repoDir, "src/main.ts", "export const v = 999;\n");
+    writeRepoFile(repoDir, "src/main.ts", "export const v = 'STASHED_UNCOMMITTED_SECRET_VALUE';\n");
     runGit(repoDir, ["stash", "push", "-m", "work in progress"]);
     expect(runGit(repoDir, ["rev-parse", "--verify", "refs/stash"])).toMatch(/^[0-9a-f]{40}$/);
 
@@ -294,7 +294,7 @@ describe("read-tools sandboxed primitives (PR 2a)", () => {
       const res = session.executeTool("git_read", { op: "show_commit", rev: badRev });
       expect(res.blockedReason).toBe("rev-rejected");
       expect(res.output).not.toContain("secretOther");
-      expect(res.output).not.toContain("999");
+      expect(res.output).not.toContain("STASHED_UNCOMMITTED_SECRET_VALUE");
     }
 
     // Valid ancestor commit works and strips secret hunks from .env
